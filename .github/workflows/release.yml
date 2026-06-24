@@ -15,6 +15,8 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: "8.2"
       - name: Build debug APK
         run: gradle assembleDebug
         working-directory: android
