@@ -1,0 +1,235 @@
+package com.droidmirror
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+class ScreenCaptureService : Service() {
+
+    private var mediaProjection: MediaProjection? = null
+    private var encoder: MediaCodec? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private val sender = StreamSender()
+    private val scope = CoroutineScope(Dispatchers.IO)
+    private var streamJob: Job? = null
+
+    @Volatile
+    private var running = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundWithNotification()
+
+        // Guard against duplicate starts: a second onStartCommand while we are
+        // already streaming would launch a second runStreaming and crash with
+        // EADDRINUSE when re-binding port 5000, tearing down the live session.
+        if (running) {
+            Log.w(TAG, "onStartCommand ignored: already streaming")
+            return START_NOT_STICKY
+        }
+
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: return START_NOT_STICKY
+        val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(EXTRA_DATA)
+        } ?: return START_NOT_STICKY
+
+        val projectionManager = getSystemService(MediaProjectionManager::class.java)
+        mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+
+        // When the PC disconnects (window closed or Disconnect pressed), stop
+        // the whole service so screen sharing ends exactly like the STOP button.
+        sender.onDisconnect = {
+            Log.i(TAG, "PC disconnected -> stopping service (same as STOP)")
+            stopSelf()
+        }
+
+        running = true
+        streamJob = scope.launch { runStreaming() }
+
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        running = false
+        scope.cancel()
+        virtualDisplay?.release()
+        encoder?.let { codec ->
+            try { codec.stop() } catch (_: Exception) {}
+            codec.release()
+        }
+        mediaProjection?.stop()
+        sender.stop()
+        super.onDestroy()
+    }
+
+    private fun startForegroundWithNotification() {
+        val channelId = "droidmirror_channel"
+        val channel = NotificationChannel(channelId, "DroidMirror", NotificationManager.IMPORTANCE_LOW)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+
+        val notification = Notification.Builder(this, channelId)
+            .setContentTitle("DroidMirror")
+            .setContentText("PCからの接続を待機中...")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun runStreaming() {
+        try {
+            // Block until the PC connects
+            Log.i(TAG, "Waiting for PC to connect on port ${StreamSender.PORT} ...")
+            sender.waitForConnection()
+            Log.i(TAG, "PC connected.")
+
+            // Get screen dimensions
+            val displayManager = getSystemService(DisplayManager::class.java)
+            val display = displayManager.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+            if (display == null) {
+                Log.e(TAG, "No default display, aborting")
+                stopSelf()
+                return
+            }
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(metrics)
+            val width = metrics.widthPixels
+            val height = metrics.heightPixels
+            val density = metrics.densityDpi
+            Log.i(TAG, "Screen ${width}x${height} @ ${density}dpi")
+
+            // Configure H.264 encoder
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                // Higher bitrate suits this full-resolution screen and reduces
+                // rate-control quality dips that show up as stutter.
+                setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
+                setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                // TCP is lossless, so frequent keyframes are unnecessary. A large
+                // interval avoids the periodic bandwidth spike (a full-res IDR
+                // frame every second) that caused visible hitching over WiFi.
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
+                // Constant bitrate smooths the data rate sent over WiFi.
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LATENCY, 0)
+                }
+            }
+
+            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val inputSurface = codec.createInputSurface()
+            codec.start()
+            encoder = codec
+            Log.i(TAG, "Encoder started.")
+
+            // Android 14+ requires a registered callback before createVirtualDisplay.
+            val mainHandler = Handler(Looper.getMainLooper())
+            mediaProjection!!.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    Log.i(TAG, "MediaProjection stopped by system/user")
+                    stopSelf()
+                }
+            }, mainHandler)
+
+            // Start capturing into the encoder's input surface
+            virtualDisplay = mediaProjection!!.createVirtualDisplay(
+                "DroidMirror",
+                width, height, density,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                inputSurface,
+                null, null
+            )
+            Log.i(TAG, "VirtualDisplay created, draining encoder...")
+
+            // Drain encoded output and send over TCP
+            val bufferInfo = MediaCodec.BufferInfo()
+            var frameCount = 0
+            var totalBytes = 0L
+            while (running && !sender.connectionLost && !Thread.currentThread().isInterrupted) {
+                val outputIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
+                when {
+                    outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> continue
+                    outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
+                    outputIndex >= 0 -> {
+                        val buffer = codec.getOutputBuffer(outputIndex)
+                        if (buffer != null && bufferInfo.size > 0) {
+                            val data = ByteArray(bufferInfo.size)
+                            buffer.position(bufferInfo.offset)
+                            buffer.get(data)
+                            val isConfig = bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                            if (isConfig) {
+                                Log.i(TAG, "Sending codec config (SPS/PPS), ${data.size} bytes")
+                            }
+                            sender.send(data)
+                            frameCount++
+                            totalBytes += data.size
+                            if (frameCount == 1 || frameCount % 60 == 0) {
+                                Log.i(TAG, "Sent buffer #$frameCount, total ${totalBytes / 1024} KiB")
+                            }
+                        }
+                        val isEos = bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                        codec.releaseOutputBuffer(outputIndex, false)
+                        if (isEos) {
+                            Log.i(TAG, "End of stream flag received")
+                            break
+                        }
+                    }
+                }
+            }
+            if (sender.connectionLost) {
+                Log.i(TAG, "PC disconnected, stopping screen capture")
+            }
+        } catch (e: Exception) {
+            // During teardown the codec is released while dequeueOutputBuffer is
+            // blocking, which throws IllegalStateException. That is expected when
+            // we are shutting down (running == false); only log unexpected ones.
+            if (running) {
+                Log.e(TAG, "Streaming failed", e)
+            } else {
+                Log.i(TAG, "Streaming stopped during teardown: ${e.message}")
+            }
+        }
+
+        Log.i(TAG, "runStreaming finished, stopping service")
+        stopSelf()
+    }
+
+    companion object {
+        private const val TAG = "DroidMirror"
+        const val EXTRA_RESULT_CODE = "resultCode"
+        const val EXTRA_DATA = "data"
+        private const val NOTIFICATION_ID = 1
+    }
+}

@@ -1,0 +1,23 @@
+# Android / Gradle
+android/.gradle/
+android/.idea/
+android/app/build/
+android/build/
+android/local.properties
+android/*.iml
+android/captures/
+android/.externalNativeBuild/
+android/.cxx/
+*.apk
+*.aab
+
+# Python
+pc/__pycache__/
+pc/*.pyc
+pc/.venv/
+pc/venv/
+pc/env/
+
+# OS
+.DS_Store
+Thumbs.db

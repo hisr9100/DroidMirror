@@ -1,0 +1,124 @@
+"""Background networking + H.264 decode, decoupled from any UI.
+
+Runs the TCP connect/retry loop and decode loop on a daemon thread and
+reports frames/status back via callbacks. Callbacks fire on the background
+thread, so callers must not touch UI widgets directly inside them.
+"""
+
+import socket
+import threading
+
+import av
+
+
+class StreamClient:
+    def __init__(self, on_frame, on_status):
+        """on_frame(ndarray BGR24) and on_status(str, str) are called from the
+        background thread. status kinds: 'connecting', 'connected', 'error',
+        'stopped'."""
+        self.on_frame = on_frame
+        self.on_status = on_status
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._sock: socket.socket | None = None
+
+    def start(self, ip: str, port: int = 5000) -> None:
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, args=(ip, port), daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        sock = self._sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+    def _run(self, ip: str, port: int) -> None:
+        self.on_status("connecting", f"{ip}:{port} に接続待機中...")
+        sock = self._connect_with_retry(ip, port)
+        if sock is None:
+            self.on_status("stopped", "接続待機を中止しました")
+            return
+
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # A read timeout lets the recv loop wake up periodically to check
+        # _stop_event even if Android never sends another byte.
+        sock.settimeout(1.0)
+        self._sock = sock
+        self.on_status("connected", "接続しました。デコード開始...")
+
+        # Decode the raw Annex-B stream directly via a CodecContext + parser.
+        # This avoids av.open()'s format probing (which buffers ~5 MB before
+        # it yields the first frame -> tens of seconds of startup latency).
+        codec = av.CodecContext.create("h264", "r")
+        # Single-threaded decode keeps end-to-end latency minimal (frame
+        # threading would buffer several frames before emitting the first).
+        try:
+            codec.thread_type = "NONE"
+            codec.thread_count = 1
+        except Exception:
+            pass
+        try:
+            codec.flags |= av.codec.context.Flags.LOW_DELAY
+        except Exception:
+            pass
+
+        total_bytes = 0
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    self.on_status("stopped", "Android側がストリームを終了しました")
+                    return
+                total_bytes += len(chunk)
+
+                # Split the byte stream into H.264 packets at NAL boundaries.
+                packets = codec.parse(chunk)
+
+                # Decode everything that arrived, but only emit the newest
+                # frame in this batch. If we fall behind, this drops stale
+                # frames instead of letting display latency grow unbounded.
+                latest = None
+                for packet in packets:
+                    try:
+                        for frame in codec.decode(packet):
+                            latest = frame
+                    except av.FFmpegError:
+                        continue
+
+                if latest is not None:
+                    self.on_frame(latest.to_ndarray(format="bgr24"))
+        except OSError as e:
+            if not self._stop_event.is_set():
+                self.on_status("error", f"通信エラー: {e}")
+                return
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+        if self._stop_event.is_set():
+            self.on_status("stopped", "切断しました")
+
+    def _connect_with_retry(self, ip: str, port: int) -> socket.socket | None:
+        while not self._stop_event.is_set():
+            try:
+                return socket.create_connection((ip, port), timeout=5)
+            except OSError:
+                if self._stop_event.wait(1):
+                    return None
+        return None
