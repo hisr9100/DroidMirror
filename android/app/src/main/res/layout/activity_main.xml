@@ -38,6 +38,39 @@
         android:alpha="0.6"
         android:layout_marginBottom="40dp" />
 
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="フレームレート"
+        android:textSize="14sp"
+        android:alpha="0.6"
+        android:layout_marginBottom="4dp" />
+
+    <RadioGroup
+        android:id="@+id/rgFrameRate"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:layout_marginBottom="40dp">
+
+        <RadioButton
+            android:id="@+id/rb30fps"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="30 fps"
+            android:textSize="16sp"
+            android:checked="true"
+            android:layout_marginEnd="24dp" />
+
+        <RadioButton
+            android:id="@+id/rb60fps"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="60 fps"
+            android:textSize="16sp" />
+
+    </RadioGroup>
+
     <Button
         android:id="@+id/btnStart"
         android:layout_width="200dp"

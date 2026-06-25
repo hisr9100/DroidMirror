@@ -22,6 +22,11 @@ from stream_client import StreamClient
 PORT = 5000
 MIN_MIRROR_WIDTH = 160
 
+# Render-loop tick. Kept well below a frame interval (8ms ~= 125Hz ceiling) so
+# the display never caps the mirror's frame rate; the phone's chosen fps (up to
+# 60) is the real limit. Polling is cheap: it just drains two small queues.
+POLL_INTERVAL_MS = 8
+
 # Win32 window-style constants, used to make the borderless mirror window
 # enumerable by Alt+Tab and screen-share pickers (Discord/Zoom).
 GWL_EXSTYLE = -20
@@ -249,7 +254,7 @@ class App(tk.Tk):
         self._build_ui()
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(33, self._poll)
+        self.after(POLL_INTERVAL_MS, self._poll)
 
     # ---------- UI ----------
 
@@ -414,7 +419,7 @@ class App(tk.Tk):
         if frame_bgr is not None:
             self._render_frame(frame_bgr)
 
-        self.after(33, self._poll)
+        self.after(POLL_INTERVAL_MS, self._poll)
 
     def _handle_status(self, kind: str, message: str):
         if kind == "connecting":

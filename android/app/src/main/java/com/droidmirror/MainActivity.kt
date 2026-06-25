@@ -5,6 +5,7 @@ import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.widget.Button
+import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
 import androidx.appcompat.app.AppCompatActivity
@@ -17,6 +18,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var btnStart: Button
     private lateinit var btnStop: Button
+    private lateinit var rgFrameRate: RadioGroup
 
     private val mediaProjectionManager by lazy {
         getSystemService(MediaProjectionManager::class.java)
@@ -36,6 +38,7 @@ class MainActivity : AppCompatActivity() {
         tvStatus = findViewById(R.id.tvStatus)
         btnStart = findViewById(R.id.btnStart)
         btnStop = findViewById(R.id.btnStop)
+        rgFrameRate = findViewById(R.id.rgFrameRate)
 
         tvIpAddress.text = getLocalIpAddress()
 
@@ -50,12 +53,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchCaptureService(resultCode: Int, data: Intent) {
+        val fps = if (rgFrameRate.checkedRadioButtonId == R.id.rb60fps) 60 else 30
         val intent = Intent(this, ScreenCaptureService::class.java).apply {
             putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
             putExtra(ScreenCaptureService.EXTRA_DATA, data)
+            putExtra(ScreenCaptureService.EXTRA_FPS, fps)
         }
         startForegroundService(intent)
-        tvStatus.text = "PCからの接続待ち..."
+        tvStatus.text = "PCからの接続待ち... (${fps}fps)"
     }
 
     private fun getLocalIpAddress(): String {

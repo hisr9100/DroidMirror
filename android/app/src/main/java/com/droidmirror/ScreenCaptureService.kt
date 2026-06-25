@@ -34,6 +34,10 @@ class ScreenCaptureService : Service() {
     private val scope = CoroutineScope(Dispatchers.IO)
     private var streamJob: Job? = null
 
+    // Target encode frame rate, chosen on the phone before Start. Read from the
+    // launch Intent so runStreaming (on a coroutine) can pick it up.
+    private var fps = DEFAULT_FPS
+
     @Volatile
     private var running = false
 
@@ -57,6 +61,8 @@ class ScreenCaptureService : Service() {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra(EXTRA_DATA)
         } ?: return START_NOT_STICKY
+
+        fps = intent.getIntExtra(EXTRA_FPS, DEFAULT_FPS)
 
         val projectionManager = getSystemService(MediaProjectionManager::class.java)
         mediaProjection = projectionManager.getMediaProjection(resultCode, data)
@@ -128,13 +134,19 @@ class ScreenCaptureService : Service() {
             val density = metrics.densityDpi
             Log.i(TAG, "Screen ${width}x${height} @ ${density}dpi")
 
+            // Scale the bit budget with the frame rate so the extra frames at
+            // 60fps do not starve each frame of bits (which would drop quality).
+            // 30fps keeps the original 8 Mbps; 60fps gets ~14 Mbps.
+            val bitRate = if (fps >= 60) 14_000_000 else 8_000_000
+            Log.i(TAG, "Encoding at ${fps}fps, ${bitRate / 1_000_000} Mbps")
+
             // Configure H.264 encoder
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 // Higher bitrate suits this full-resolution screen and reduces
                 // rate-control quality dips that show up as stutter.
-                setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
-                setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 // TCP is lossless, so frequent keyframes are unnecessary. A large
                 // interval avoids the periodic bandwidth spike (a full-res IDR
                 // frame every second) that caused visible hitching over WiFi.
@@ -230,6 +242,8 @@ class ScreenCaptureService : Service() {
         private const val TAG = "DroidMirror"
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_DATA = "data"
+        const val EXTRA_FPS = "fps"
+        const val DEFAULT_FPS = 30
         private const val NOTIFICATION_ID = 1
     }
 }
