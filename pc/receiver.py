@@ -7,8 +7,10 @@
   destroyed on disconnect.
 """
 
+import ctypes
 import json
 import queue
+import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
@@ -19,6 +21,12 @@ from stream_client import StreamClient
 
 PORT = 5000
 MIN_MIRROR_WIDTH = 160
+
+# Win32 window-style constants, used to make the borderless mirror window
+# enumerable by Alt+Tab and screen-share pickers (Discord/Zoom).
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
 
 # Persist the last-used IP, window geometries and options between runs. Stored
 # in the user's home dir so it does not pollute the repository.
@@ -65,9 +73,14 @@ class MirrorWindow(tk.Toplevel):
     def __init__(self, master, aspect: float, initial_geometry, topmost: bool):
         super().__init__(master)
         self.aspect = aspect
+        self._topmost = bool(topmost)
+        # Title is invisible (no title bar) but is read by screen-share pickers
+        # as the window's display name. Kept distinct from the control window's
+        # "DroidMirror" title so the two are easy to tell apart in the picker.
+        self.title("DroidMirror - ミラー画面")
         self.overrideredirect(True)
         self.configure(bg="black")
-        self.attributes("-topmost", bool(topmost))
+        self.attributes("-topmost", self._topmost)
 
         self.canvas = tk.Canvas(self, bg="black", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
@@ -77,6 +90,7 @@ class MirrorWindow(tk.Toplevel):
         self._move_off = (0, 0)
 
         self._apply_initial_geometry(initial_geometry)
+        self._force_app_window()
 
         # Drag to move (title-bar-like), wheel to resize. Bound on both the
         # window and the canvas so the whole surface is interactive.
@@ -108,7 +122,52 @@ class MirrorWindow(tk.Toplevel):
         return self.geometry()
 
     def set_topmost(self, on: bool):
-        self.attributes("-topmost", bool(on))
+        self._topmost = bool(on)
+        self.attributes("-topmost", self._topmost)
+
+    # ---------- Windows: make the borderless window shareable ----------
+
+    def _force_app_window(self):
+        """Make this borderless window enumerable by Alt+Tab and screen-share
+        pickers (Discord/Zoom).
+
+        overrideredirect(True) makes Tk create the OS window with
+        WS_EX_TOOLWINDOW, which excludes it from the taskbar, Alt+Tab and the
+        window lists those apps build. Swap in WS_EX_APPWINDOW so Windows treats
+        it as a normal application window, then re-map it so the change is
+        picked up. No-op on non-Windows platforms.
+        """
+        if sys.platform != "win32":
+            return
+        try:
+            self.update_idletasks()
+            user32 = ctypes.windll.user32
+            user32.GetParent.restype = ctypes.c_void_p
+            user32.GetParent.argtypes = [ctypes.c_void_p]
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            user32.SetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+
+            # winfo_id() is the inner Tk window; its parent is the OS top-level
+            # wrapper that carries the window styles.
+            hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            style = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+
+            # Hide + reshow so the taskbar / Alt+Tab / share pickers re-evaluate.
+            self.withdraw()
+            self.after(10, self._reshow)
+        except (OSError, AttributeError, tk.TclError):
+            pass
+
+    def _reshow(self):
+        try:
+            self.deiconify()
+            self.attributes("-topmost", self._topmost)
+        except tk.TclError:
+            pass
 
     # ---------- move ----------
 
