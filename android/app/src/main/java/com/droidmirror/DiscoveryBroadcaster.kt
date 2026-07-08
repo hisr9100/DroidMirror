@@ -1,0 +1,63 @@
+package com.droidmirror
+
+import android.util.Log
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+
+/**
+ * Announces this phone's presence on the LAN via periodic UDP broadcast so the
+ * PC can auto-discover and connect without the user typing an IP address.
+ */
+class DiscoveryBroadcaster {
+    private var thread: Thread? = null
+
+    @Volatile
+    private var running = false
+
+    fun start() {
+        if (running) return
+        running = true
+        val t = Thread {
+            var socket: DatagramSocket? = null
+            try {
+                socket = DatagramSocket()
+                socket.broadcast = true
+                val payload = MESSAGE.toByteArray()
+                val address = InetAddress.getByName("255.255.255.255")
+                val packet = DatagramPacket(payload, payload.size, address, PORT)
+                while (running) {
+                    try {
+                        socket.send(packet)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Broadcast send failed: ${e.message}")
+                    }
+                    Thread.sleep(INTERVAL_MS)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "DiscoveryBroadcaster failed: ${e.message}")
+            } finally {
+                socket?.close()
+            }
+        }
+        t.isDaemon = true
+        t.name = "DroidMirror-DiscoveryBroadcaster"
+        thread = t
+        t.start()
+        Log.i(TAG, "DiscoveryBroadcaster started")
+    }
+
+    fun stop() {
+        running = false
+        thread?.interrupt()
+        thread = null
+        Log.i(TAG, "DiscoveryBroadcaster stopped")
+    }
+
+    companion object {
+        const val PORT = 5001
+        const val MESSAGE = "DROIDMIRROR_HELLO_V1"
+        private const val INTERVAL_MS = 1000L
+        private const val TAG = "DroidMirror"
+    }
+}

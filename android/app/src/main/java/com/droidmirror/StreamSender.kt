@@ -12,6 +12,7 @@ class StreamSender {
     private var clientSocket: Socket? = null
     private var outputStream: OutputStream? = null
     private var monitorThread: Thread? = null
+    private val broadcaster = DiscoveryBroadcaster()
 
     /**
      * Set once the PC disconnects (write failure or the monitor thread sees the
@@ -39,7 +40,9 @@ class StreamSender {
         server.bind(InetSocketAddress(PORT))
         serverSocket = server
         Log.i(TAG, "ServerSocket listening on $PORT, waiting for accept...")
+        broadcaster.start()
         val socket = server.accept()
+        broadcaster.stop()
         socket.tcpNoDelay = true
         clientSocket = socket
         outputStream = socket.getOutputStream()
@@ -88,6 +91,7 @@ class StreamSender {
 
     fun stop() {
         stopping = true
+        broadcaster.stop()
         try { outputStream?.close() } catch (_: IOException) {}
         try { clientSocket?.close() } catch (_: IOException) {}
         try { serverSocket?.close() } catch (_: IOException) {}

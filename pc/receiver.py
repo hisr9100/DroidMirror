@@ -1,7 +1,10 @@
 """DroidMirror PC receiver - Tkinter GUI (two-window layout).
 
-- Window 1 (App, tk.Tk): always-visible control window. Enter the IP, connect/
-  disconnect, see status, toggle the mirror window's always-on-top.
+- Window 1 (App, tk.Tk): always-visible control window. Listens for the
+  phone's discovery broadcast and auto-connects; shows status, a manual
+  disconnect button, and toggles the mirror window's always-on-top. Closing it
+  (X / Alt+F4) hides it to the system tray instead of quitting, so it keeps
+  waiting for the phone in the background. Quit from the tray menu.
 - Window 2 (MirrorWindow, tk.Toplevel): borderless video window. Shows the live
   frames, aspect-locked. Wheel = zoom, drag = move. Created on the first frame,
   destroyed on disconnect.
@@ -11,13 +14,23 @@ import ctypes
 import json
 import queue
 import sys
+import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
+import autostart
+from discovery import DiscoveryListener
 from stream_client import StreamClient
+
+try:
+    import pystray
+    _HAS_TRAY = True
+except ImportError:
+    pystray = None
+    _HAS_TRAY = False
 
 PORT = 5000
 MIN_MIRROR_WIDTH = 160
@@ -55,6 +68,16 @@ def save_settings(data: dict) -> None:
             json.dump(data, f)
     except OSError:
         pass
+
+
+def _make_tray_image() -> Image.Image:
+    """A simple blue phone glyph for the system-tray icon (no icon file needed)."""
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([20, 6, 44, 58], radius=6, fill=(60, 140, 235))
+    draw.rectangle([24, 13, 40, 49], fill=(18, 18, 18))       # screen
+    draw.ellipse([30, 52, 34, 56], fill=(18, 18, 18))         # home button
+    return img
 
 
 def _parse_geometry(geom: str):
@@ -245,16 +268,48 @@ class App(tk.Tk):
 
         self._frame_q: queue.Queue = queue.Queue(maxsize=1)
         self._status_q: queue.Queue = queue.Queue()
+        self._hello_q: queue.Queue = queue.Queue()
         self._connecting = False
         self._aspect = None              # phone width / height, from first frame
         self.mirror: MirrorWindow | None = None
 
         self.client = StreamClient(on_frame=self._queue_frame, on_status=self._queue_status)
+        self.discovery = DiscoveryListener(on_hello=self._queue_hello)
+        self._tray_icon = None
 
         self._build_ui()
 
+        self.discovery.start()
+        self._create_tray_icon()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(POLL_INTERVAL_MS, self._poll)
+
+    # ---------- system tray ----------
+
+    def _create_tray_icon(self):
+        if not _HAS_TRAY:
+            return
+        menu = pystray.Menu(
+            pystray.MenuItem("開く", self._on_tray_open, default=True),
+            pystray.MenuItem("終了", self._on_tray_quit),
+        )
+        self._tray_icon = pystray.Icon(
+            "DroidMirror", _make_tray_image(), "DroidMirror", menu
+        )
+        # pystray's run() blocks on its own message loop; keep it off the Tk
+        # thread. Menu callbacks fire here, so they marshal back via after().
+        threading.Thread(target=self._tray_icon.run, daemon=True).start()
+
+    def _on_tray_open(self, _icon=None, _item=None):
+        self.after(0, self._show_window)
+
+    def _on_tray_quit(self, _icon=None, _item=None):
+        self.after(0, self._quit_app)
+
+    def _show_window(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
 
     # ---------- UI ----------
 
@@ -262,39 +317,15 @@ class App(tk.Tk):
         frame = ttk.Frame(self, padding=20)
         frame.pack(fill="both", expand=True)
 
-        ttk.Label(frame, text="Android端末のIPアドレス").pack(anchor="w")
+        self.status_var = tk.StringVar(value="スマホの共有を待機中...")
+        ttk.Label(frame, textvariable=self.status_var, foreground="#555").pack(
+            anchor="w", pady=(0, 12)
+        )
 
-        octets_row = ttk.Frame(frame)
-        octets_row.pack(pady=(4, 12))
-
-        saved_ip = self._settings.get("ip")
-        if isinstance(saved_ip, list) and len(saved_ip) == 4:
-            defaults = tuple(str(o) for o in saved_ip)
-        else:
-            defaults = ("192", "168", "", "")
-        validate_cmd = self.register(self._validate_octet)
-        self.octet_vars = []
-        self.octet_entries = []
-        for i, default in enumerate(defaults):
-            var = tk.StringVar(value=default)
-            entry = ttk.Entry(
-                octets_row,
-                textvariable=var,
-                width=4,
-                justify="center",
-                validate="key",
-                validatecommand=(validate_cmd, "%P"),
-            )
-            entry.grid(row=0, column=i * 2)
-            entry.bind("<KeyRelease>", lambda e, idx=i: self._on_octet_key(e, idx))
-            entry.bind("<Return>", lambda _e: self._on_connect_clicked())
-            self.octet_vars.append(var)
-            self.octet_entries.append(entry)
-            if i < 3:
-                ttk.Label(octets_row, text=".").grid(row=0, column=i * 2 + 1, padx=4)
-
-        self.connect_button = ttk.Button(frame, text="接続", command=self._on_connect_clicked)
-        self.connect_button.pack(fill="x")
+        self.disconnect_button = ttk.Button(
+            frame, text="切断", command=self._on_disconnect_clicked, state="disabled"
+        )
+        self.disconnect_button.pack(fill="x")
 
         self.topmost_var = tk.BooleanVar(value=bool(self._settings.get("topmost", True)))
         ttk.Checkbutton(
@@ -304,46 +335,36 @@ class App(tk.Tk):
             command=self._on_topmost_toggle,
         ).pack(anchor="w", pady=(12, 0))
 
-        self.status_var = tk.StringVar(value="")
-        ttk.Label(frame, textvariable=self.status_var, foreground="#555").pack(
-            anchor="w", pady=(12, 0)
-        )
+        self.autostart_var = tk.BooleanVar(value=autostart.is_installed())
+        ttk.Checkbutton(
+            frame,
+            text="Windowsログイン時に自動起動",
+            variable=self.autostart_var,
+            command=self._on_autostart_toggle,
+        ).pack(anchor="w", pady=(4, 0))
 
-    @staticmethod
-    def _validate_octet(proposed: str) -> bool:
-        if proposed == "":
-            return True
-        if not proposed.isdigit() or len(proposed) > 3:
-            return False
-        return int(proposed) <= 255
-
-    def _on_octet_key(self, event, idx: int):
-        # Auto-advance to the next box once this one looks "full".
-        if event.keysym == "period":
-            if idx < 3:
-                self.octet_entries[idx + 1].focus_set()
-            return
-        value = self.octet_vars[idx].get()
-        if len(value) >= 3 and idx < 3:
-            self.octet_entries[idx + 1].focus_set()
+    def _on_autostart_toggle(self):
+        try:
+            if self.autostart_var.get():
+                autostart.install()
+            else:
+                autostart.uninstall()
+        except OSError as e:
+            self.autostart_var.set(autostart.is_installed())
+            self.status_var.set(f"自動起動の設定に失敗しました: {e}")
 
     # ---------- connect / disconnect ----------
 
-    def _on_connect_clicked(self):
+    def _on_hello(self, ip: str):
         if self._connecting:
-            self._teardown_session()
-            self.status_var.set("切断しました")
-            return
-
-        octets = [v.get().strip() for v in self.octet_vars]
-        if any(o == "" for o in octets):
-            self.status_var.set("IPアドレスを入力してください")
-            return
-        ip = ".".join(octets)
-
+            return  # already connecting/connected; ignore repeat broadcasts
         self._set_connecting(True)
-        self.status_var.set("接続待機中...")
+        self.status_var.set(f"{ip} を検出、接続中...")
         self.client.start(ip, PORT)
+
+    def _on_disconnect_clicked(self):
+        self._teardown_session()
+        self.status_var.set("スマホの共有を待機中...")
 
     def _teardown_session(self):
         self.client.stop()
@@ -353,10 +374,7 @@ class App(tk.Tk):
 
     def _set_connecting(self, connecting: bool):
         self._connecting = connecting
-        state = "disabled" if connecting else "normal"
-        for entry in self.octet_entries:
-            entry.configure(state=state)
-        self.connect_button.configure(text="切断" if connecting else "接続")
+        self.disconnect_button.configure(state="normal" if connecting else "disabled")
 
     def _on_topmost_toggle(self):
         if self.mirror is not None:
@@ -404,7 +422,17 @@ class App(tk.Tk):
     def _queue_status(self, kind: str, message: str):
         self._status_q.put((kind, message))
 
+    def _queue_hello(self, ip: str):
+        self._hello_q.put(ip)
+
     def _poll(self):
+        try:
+            ip = self._hello_q.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self._on_hello(ip)
+
         while True:
             try:
                 kind, message = self._status_q.get_nowait()
@@ -448,6 +476,20 @@ class App(tk.Tk):
     # ---------- shutdown ----------
 
     def _on_close(self):
+        # X / Alt+F4: hide to the tray and keep waiting in the background. With
+        # no tray available, fall back to a real quit so the app is still
+        # closable.
+        if self._tray_icon is not None:
+            self._persist_settings()
+            self.withdraw()
+        else:
+            self._quit_app()
+
+    def _quit_app(self):
+        if self._tray_icon is not None:
+            self._tray_icon.stop()
+            self._tray_icon = None
+        self.discovery.stop()
         self.client.stop()
         self._persist_settings()
         self._destroy_mirror_silent()
@@ -459,7 +501,6 @@ class App(tk.Tk):
             self.mirror = None
 
     def _persist_settings(self):
-        self._settings["ip"] = [v.get().strip() for v in self.octet_vars]
         self._settings["main_geometry"] = self.geometry()
         if self.mirror is not None:
             self._settings["mirror_geometry"] = self.mirror.current_geometry()

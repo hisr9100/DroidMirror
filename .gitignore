@@ -18,6 +18,12 @@ pc/.venv/
 pc/venv/
 pc/env/
 
+# PyInstaller build artifacts
+pc/build/
+pc/dist/
+pc/*.spec
+*.exe
+
 # OS
 .DS_Store
 Thumbs.db
