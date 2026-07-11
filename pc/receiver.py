@@ -251,7 +251,7 @@ class MirrorWindow(tk.Toplevel):
 
 
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self, start_hidden: bool = False):
         super().__init__()
         self.title("DroidMirror")
         self.minsize(320, 200)
@@ -283,6 +283,13 @@ class App(tk.Tk):
         self._create_tray_icon()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(POLL_INTERVAL_MS, self._poll)
+
+        # Login autostart (--background): stay hidden in the tray and keep
+        # waiting for the phone, without popping the control window. Only hide
+        # when there's a tray to reopen from; otherwise the app would be
+        # unreachable, so fall back to showing the window.
+        if start_hidden and self._tray_icon is not None:
+            self.withdraw()
 
     # ---------- system tray ----------
 
@@ -509,4 +516,5 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
-    App().mainloop()
+    start_hidden = "--background" in sys.argv[1:]
+    App(start_hidden=start_hidden).mainloop()

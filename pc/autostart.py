@@ -47,7 +47,11 @@ def _vbs_quote(s: str) -> str:
 def install() -> None:
     receiver = Path(__file__).with_name("receiver.py").resolve()
     pyw = _pythonw_path()
-    command_line = f"{_vbs_quote(str(pyw))} {_vbs_quote(str(receiver))}"
+    # --background: launch straight into the system tray without showing the
+    # control window, since login startup should be unobtrusive.
+    command_line = (
+        f"{_vbs_quote(str(pyw))} {_vbs_quote(str(receiver))} --background"
+    )
     vbs_content = (
         'Set objShell = CreateObject("WScript.Shell")\r\n'
         f'objShell.Run {_vbs_quote(command_line)}, 0, False\r\n'
