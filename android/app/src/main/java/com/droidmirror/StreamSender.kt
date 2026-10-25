@@ -29,8 +29,10 @@ class StreamSender {
     /** Invoked from the monitor thread when the PC closes the connection. */
     var onDisconnect: (() -> Unit)? = null
 
-    /** Blocks until the PC connects. Call from a background thread. */
-    fun waitForConnection() {
+    /** Blocks until the PC connects. Call from a background thread.
+     *  [fps] is the chosen frame rate (0 = unlimited), announced in the
+     *  discovery broadcast so the PC can report the measured rate. */
+    fun waitForConnection(fps: Int) {
         connectionLost = false
         stopping = false
         // SO_REUSEADDR lets us re-bind immediately after a restart instead of
@@ -40,7 +42,7 @@ class StreamSender {
         server.bind(InetSocketAddress(PORT))
         serverSocket = server
         Log.i(TAG, "ServerSocket listening on $PORT, waiting for accept...")
-        broadcaster.start()
+        broadcaster.start(fps)
         val socket = server.accept()
         broadcaster.stop()
         socket.tcpNoDelay = true

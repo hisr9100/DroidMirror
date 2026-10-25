@@ -15,7 +15,7 @@ class DiscoveryBroadcaster {
     @Volatile
     private var running = false
 
-    fun start() {
+    fun start(fps: Int) {
         if (running) return
         running = true
         val t = Thread {
@@ -23,7 +23,10 @@ class DiscoveryBroadcaster {
             try {
                 socket = DatagramSocket()
                 socket.broadcast = true
-                val payload = MESSAGE.toByteArray()
+                // Append the chosen fps (0 = unlimited) so the PC can show the
+                // measured frame rate in unlimited mode. The base token stays a
+                // prefix so older receivers that match it still discover us.
+                val payload = "$MESSAGE|fps=$fps".toByteArray()
                 val address = InetAddress.getByName("255.255.255.255")
                 val packet = DatagramPacket(payload, payload.size, address, PORT)
                 while (running) {

@@ -7,17 +7,20 @@ thread, so callers must not touch UI widgets directly inside them.
 
 import socket
 import threading
+import time
 
 import av
 
 
 class StreamClient:
-    def __init__(self, on_frame, on_status):
+    def __init__(self, on_frame, on_status, on_fps=None):
         """on_frame(ndarray BGR24) and on_status(str, str) are called from the
         background thread. status kinds: 'connecting', 'connected', 'error',
-        'stopped'."""
+        'stopped'. on_fps(float), if given, is called about once a second with
+        the measured decode frame rate."""
         self.on_frame = on_frame
         self.on_status = on_status
+        self.on_fps = on_fps
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._sock: socket.socket | None = None
@@ -73,6 +76,10 @@ class StreamClient:
             pass
 
         total_bytes = 0
+        # Measure the real decode frame rate: count every decoded frame (not
+        # just the ones we display) and report it ~once a second.
+        fps_count = 0
+        fps_t0 = time.monotonic()
         try:
             while not self._stop_event.is_set():
                 try:
@@ -95,11 +102,20 @@ class StreamClient:
                     try:
                         for frame in codec.decode(packet):
                             latest = frame
+                            fps_count += 1
                     except av.FFmpegError:
                         continue
 
                 if latest is not None:
                     self.on_frame(latest.to_ndarray(format="bgr24"))
+
+                if self.on_fps is not None:
+                    now = time.monotonic()
+                    elapsed = now - fps_t0
+                    if elapsed >= 1.0:
+                        self.on_fps(fps_count / elapsed)
+                        fps_count = 0
+                        fps_t0 = now
         except OSError as e:
             if not self._stop_event.is_set():
                 self.on_status("error", f"通信エラー: {e}")

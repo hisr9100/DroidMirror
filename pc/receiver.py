@@ -270,11 +270,17 @@ class App(tk.Tk):
         self._frame_q: queue.Queue = queue.Queue(maxsize=1)
         self._status_q: queue.Queue = queue.Queue()
         self._hello_q: queue.Queue = queue.Queue()
+        self._fps_q: queue.Queue = queue.Queue()
         self._connecting = False
         self._aspect = None              # phone width / height, from first frame
+        self._phone_fps = None           # phone's fps setting (0 = unlimited)
         self.mirror: MirrorWindow | None = None
 
-        self.client = StreamClient(on_frame=self._queue_frame, on_status=self._queue_status)
+        self.client = StreamClient(
+            on_frame=self._queue_frame,
+            on_status=self._queue_status,
+            on_fps=self._queue_fps,
+        )
         self.discovery = DiscoveryListener(on_hello=self._queue_hello)
         self._tray_icon = None
 
@@ -331,6 +337,14 @@ class App(tk.Tk):
 
         self.status_var = tk.StringVar(value="スマホの共有を待機中...")
         ttk.Label(frame, textvariable=self.status_var, foreground="#555").pack(
+            anchor="w", pady=(0, 4)
+        )
+
+        # Measured frame rate, shown only in unlimited mode. This control
+        # window is deliberately the one NOT picked up by screen-share pickers,
+        # so the overlay never appears in what others see.
+        self.fps_var = tk.StringVar(value="")
+        ttk.Label(frame, textvariable=self.fps_var, foreground="#2a8a4a").pack(
             anchor="w", pady=(0, 12)
         )
 
@@ -367,9 +381,10 @@ class App(tk.Tk):
 
     # ---------- connect / disconnect ----------
 
-    def _on_hello(self, ip: str):
+    def _on_hello(self, ip: str, fps=None):
         if self._connecting:
             return  # already connecting/connected; ignore repeat broadcasts
+        self._phone_fps = fps
         self._set_connecting(True)
         self.status_var.set(f"{ip} を検出、接続中...")
         self.client.start(ip, PORT)
@@ -383,6 +398,8 @@ class App(tk.Tk):
         self._destroy_mirror()
         self._set_connecting(False)
         self._aspect = None
+        self._phone_fps = None
+        self.fps_var.set("")
 
     def _set_connecting(self, connecting: bool):
         self._connecting = connecting
@@ -434,16 +451,19 @@ class App(tk.Tk):
     def _queue_status(self, kind: str, message: str):
         self._status_q.put((kind, message))
 
-    def _queue_hello(self, ip: str):
-        self._hello_q.put(ip)
+    def _queue_hello(self, ip: str, fps=None):
+        self._hello_q.put((ip, fps))
+
+    def _queue_fps(self, fps: float):
+        self._fps_q.put(fps)
 
     def _poll(self):
         try:
-            ip = self._hello_q.get_nowait()
+            ip, fps = self._hello_q.get_nowait()
         except queue.Empty:
             pass
         else:
-            self._on_hello(ip)
+            self._on_hello(ip, fps)
 
         while True:
             try:
@@ -451,6 +471,16 @@ class App(tk.Tk):
             except queue.Empty:
                 break
             self._handle_status(kind, message)
+
+        # Keep only the most recent fps sample, then show it.
+        latest_fps = None
+        while True:
+            try:
+                latest_fps = self._fps_q.get_nowait()
+            except queue.Empty:
+                break
+        if latest_fps is not None:
+            self._update_fps(latest_fps)
 
         try:
             frame_bgr = self._frame_q.get_nowait()
@@ -470,7 +500,17 @@ class App(tk.Tk):
             self._destroy_mirror()
             self._set_connecting(False)
             self._aspect = None
+            self._phone_fps = None
+            self.fps_var.set("")
             self.status_var.set(message)
+
+    def _update_fps(self, fps: float):
+        # Only in unlimited mode (phone fps == 0): at 30/60 the rate is fixed
+        # and already known, so the measured number adds nothing.
+        if self._connecting and self._phone_fps == 0:
+            self.fps_var.set(f"実測: {fps:.1f} fps")
+        else:
+            self.fps_var.set("")
 
     def _render_frame(self, frame_bgr):
         # Ignore stray frames left in the queue after a disconnect; otherwise the

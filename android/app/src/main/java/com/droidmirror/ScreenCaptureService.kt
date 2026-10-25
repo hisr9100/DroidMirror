@@ -115,7 +115,7 @@ class ScreenCaptureService : Service() {
         try {
             // Block until the PC connects
             Log.i(TAG, "Waiting for PC to connect on port ${StreamSender.PORT} ...")
-            sender.waitForConnection()
+            sender.waitForConnection(fps)
             Log.i(TAG, "PC connected.")
 
             // Get screen dimensions
