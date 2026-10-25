@@ -1,6 +1,8 @@
 package com.droidmirror
 
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
 import android.os.Bundle
@@ -19,6 +21,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStart: Button
     private lateinit var btnStop: Button
     private lateinit var rgFrameRate: RadioGroup
+
+    private val prefs: SharedPreferences by lazy {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
 
     private val mediaProjectionManager by lazy {
         getSystemService(MediaProjectionManager::class.java)
@@ -42,6 +48,20 @@ class MainActivity : AppCompatActivity() {
 
         tvIpAddress.text = getLocalIpAddress()
 
+        // Restore the last-used frame rate, then persist it whenever the user
+        // switches the radio button.
+        val savedFps = prefs.getInt(KEY_FPS, 30)
+        rgFrameRate.check(
+            when (savedFps) {
+                UNLIMITED_FPS -> R.id.rbUnlimited
+                60 -> R.id.rb60fps
+                else -> R.id.rb30fps
+            }
+        )
+        rgFrameRate.setOnCheckedChangeListener { _, checkedId ->
+            prefs.edit().putInt(KEY_FPS, fpsForChecked(checkedId)).apply()
+        }
+
         btnStart.setOnClickListener {
             capturePermission.launch(mediaProjectionManager.createScreenCaptureIntent())
         }
@@ -53,14 +73,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchCaptureService(resultCode: Int, data: Intent) {
-        val fps = if (rgFrameRate.checkedRadioButtonId == R.id.rb60fps) 60 else 30
+        val fps = fpsForChecked(rgFrameRate.checkedRadioButtonId)
         val intent = Intent(this, ScreenCaptureService::class.java).apply {
             putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
             putExtra(ScreenCaptureService.EXTRA_DATA, data)
             putExtra(ScreenCaptureService.EXTRA_FPS, fps)
         }
         startForegroundService(intent)
-        tvStatus.text = "PCからの接続待ち... (${fps}fps)"
+        val label = if (fps == UNLIMITED_FPS) "無制限" else "${fps}fps"
+        tvStatus.text = "PCからの接続待ち... ($label)"
+    }
+
+    private fun fpsForChecked(checkedId: Int): Int = when (checkedId) {
+        R.id.rbUnlimited -> UNLIMITED_FPS
+        R.id.rb60fps -> 60
+        else -> 30
     }
 
     private fun getLocalIpAddress(): String {
@@ -89,5 +116,11 @@ class MainActivity : AppCompatActivity() {
             (ip shr 16) and 0xff,
             (ip shr 24) and 0xff
         )
+    }
+
+    companion object {
+        private const val PREFS_NAME = "droidmirror_prefs"
+        private const val KEY_FPS = "frame_rate"
+        private const val UNLIMITED_FPS = ScreenCaptureService.UNLIMITED_FPS
     }
 }

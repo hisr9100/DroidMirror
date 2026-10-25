@@ -134,11 +134,24 @@ class ScreenCaptureService : Service() {
             val density = metrics.densityDpi
             Log.i(TAG, "Screen ${width}x${height} @ ${density}dpi")
 
-            // Scale the bit budget with the frame rate so the extra frames at
-            // 60fps do not starve each frame of bits (which would drop quality).
-            // 30fps keeps the original 8 Mbps; 60fps gets ~14 Mbps.
-            val bitRate = if (fps >= 60) 14_000_000 else 8_000_000
-            Log.i(TAG, "Encoding at ${fps}fps, ${bitRate / 1_000_000} Mbps")
+            // fps == UNLIMITED_FPS means "no cap": run the encoder at the
+            // display's own refresh rate (e.g. 90/120Hz) so MediaProjection can
+            // push every frame it produces. The refresh rate is the real
+            // hardware ceiling, so this is as fast as the phone can go.
+            val refreshRate = display.refreshRate.toInt().coerceAtLeast(60)
+            val effectiveFps = if (fps == UNLIMITED_FPS) refreshRate else fps
+
+            // Scale the bit budget with the frame rate so the extra frames do
+            // not starve each frame of bits (which would drop quality). 30fps
+            // keeps the original 8 Mbps; 60fps gets ~14 Mbps; higher refresh
+            // rates in unlimited mode scale up from there.
+            val bitRate = when {
+                effectiveFps >= 90 -> 20_000_000
+                effectiveFps >= 60 -> 14_000_000
+                else -> 8_000_000
+            }
+            val fpsLabel = if (fps == UNLIMITED_FPS) "unlimited (${effectiveFps}Hz)" else "${fps}fps"
+            Log.i(TAG, "Encoding at $fpsLabel, ${bitRate / 1_000_000} Mbps")
 
             // Configure H.264 encoder
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
@@ -146,7 +159,7 @@ class ScreenCaptureService : Service() {
                 // Higher bitrate suits this full-resolution screen and reduces
                 // rate-control quality dips that show up as stutter.
                 setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, effectiveFps)
                 // TCP is lossless, so frequent keyframes are unnecessary. A large
                 // interval avoids the periodic bandwidth spike (a full-res IDR
                 // frame every second) that caused visible hitching over WiFi.
@@ -244,6 +257,8 @@ class ScreenCaptureService : Service() {
         const val EXTRA_DATA = "data"
         const val EXTRA_FPS = "fps"
         const val DEFAULT_FPS = 30
+        // Sentinel for the "unlimited" option: encode at the display refresh rate.
+        const val UNLIMITED_FPS = 0
         private const val NOTIFICATION_ID = 1
     }
 }

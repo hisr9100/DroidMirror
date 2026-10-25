@@ -67,6 +67,14 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="60 fps"
+            android:textSize="16sp"
+            android:layout_marginEnd="24dp" />
+
+        <RadioButton
+            android:id="@+id/rbUnlimited"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="無制限"
             android:textSize="16sp" />
 
     </RadioGroup>

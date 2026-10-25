@@ -35,10 +35,11 @@ except ImportError:
 PORT = 5000
 MIN_MIRROR_WIDTH = 160
 
-# Render-loop tick. Kept well below a frame interval (8ms ~= 125Hz ceiling) so
-# the display never caps the mirror's frame rate; the phone's chosen fps (up to
-# 60) is the real limit. Polling is cheap: it just drains two small queues.
-POLL_INTERVAL_MS = 8
+# Render-loop tick. Kept well below a frame interval (4ms ~= 250Hz ceiling) so
+# the display never caps the mirror's frame rate; the phone's chosen fps is the
+# real limit, including "unlimited" mode (the phone's display refresh rate, e.g.
+# 120Hz). Polling is cheap: it just drains two small queues.
+POLL_INTERVAL_MS = 4
 
 # Win32 window-style constants, used to make the borderless mirror window
 # enumerable by Alt+Tab and screen-share pickers (Discord/Zoom).
