@@ -280,6 +280,10 @@ class App(tk.Tk):
 
         self._build_ui()
 
+        # Migrate a stale autostart script (e.g. one without --background)
+        # written by an older build to the current format.
+        autostart.refresh_if_installed()
+
         self.discovery.start()
         self._create_tray_icon()
         self.protocol("WM_DELETE_WINDOW", self._on_close)

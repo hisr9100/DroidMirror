@@ -61,6 +61,23 @@ def install() -> None:
     _vbs_path().write_text(vbs_content, encoding="utf-8", newline="")
 
 
+def refresh_if_installed() -> None:
+    """If autostart is enabled but the on-disk VBS predates the current format
+    (e.g. missing the --background flag), rewrite it. Lets format changes reach
+    users who enabled autostart on an older build without them having to toggle
+    it off and on again.
+    """
+    vbs = _vbs_path()
+    if not vbs.exists():
+        return
+    try:
+        current = vbs.read_text(encoding="utf-8")
+    except OSError:
+        return
+    if "--background" not in current:
+        install()
+
+
 def uninstall() -> None:
     try:
         _vbs_path().unlink()
