@@ -12,6 +12,8 @@
 
 import ctypes
 import json
+import logging
+import logging.handlers
 import queue
 import sys
 import threading
@@ -50,6 +52,38 @@ WS_EX_APPWINDOW = 0x00040000
 # Persist the last-used IP, window geometries and options between runs. Stored
 # in the user's home dir so it does not pollute the repository.
 SETTINGS_PATH = Path.home() / ".droidmirror.json"
+
+# Runs windowed (pythonw / PyInstaller --windowed), so there is no console to
+# see errors in; keep a small rotating log next to the settings instead.
+LOG_PATH = Path.home() / ".droidmirror.log"
+
+log = logging.getLogger("droidmirror")
+
+
+def setup_logging() -> None:
+    try:
+        handler = logging.handlers.RotatingFileHandler(
+            LOG_PATH, maxBytes=1_000_000, backupCount=2, encoding="utf-8"
+        )
+    except OSError:
+        return
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(threadName)s %(name)s: %(message)s")
+    )
+    root = logging.getLogger()
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+
+    # Uncaught exceptions in background threads otherwise go to a stderr that
+    # does not exist under pythonw.
+    def _thread_excepthook(args):
+        log.error(
+            "uncaught exception in thread %s",
+            args.thread.name if args.thread else "?",
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    threading.excepthook = _thread_excepthook
 
 
 def load_settings() -> dict:
@@ -302,6 +336,10 @@ class App(tk.Tk):
         if start_hidden and self._tray_icon is not None:
             self.withdraw()
 
+    def report_callback_exception(self, exc, val, tb):
+        # Tk callback errors (e.g. inside _poll) would otherwise vanish.
+        log.error("exception in Tk callback", exc_info=(exc, val, tb))
+
     # ---------- system tray ----------
 
     def _create_tray_icon(self):
@@ -384,12 +422,14 @@ class App(tk.Tk):
     def _on_hello(self, ip: str, fps=None):
         if self._connecting:
             return  # already connecting/connected; ignore repeat broadcasts
+        log.info("phone discovered at %s (fps=%s)", ip, fps)
         self._phone_fps = fps
         self._set_connecting(True)
         self.status_var.set(f"{ip} を検出、接続中...")
         self.client.start(ip, PORT)
 
     def _on_disconnect_clicked(self):
+        log.info("disconnect clicked")
         self._teardown_session()
         self.status_var.set("スマホの共有を待機中...")
 
@@ -497,6 +537,7 @@ class App(tk.Tk):
         elif kind == "connected":
             self.status_var.set("ミラーリング中")
         elif kind in ("error", "stopped"):
+            log.info("session ended (%s): %s", kind, message)
             self._destroy_mirror()
             self._set_connecting(False)
             self._aspect = None
@@ -520,6 +561,7 @@ class App(tk.Tk):
         if self._aspect is None:
             h, w = frame_bgr.shape[:2]
             self._aspect = w / h
+            log.info("first frame %dx%d", w, h)
             self.status_var.set(f"ミラーリング中: {w}x{h}")
             self._ensure_mirror(self._aspect)
         if self.mirror is not None:
@@ -561,5 +603,7 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    setup_logging()
     start_hidden = "--background" in sys.argv[1:]
+    log.info("receiver starting (background=%s)", start_hidden)
     App(start_hidden=start_hidden).mainloop()

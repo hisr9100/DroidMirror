@@ -167,6 +167,10 @@ class ScreenCaptureService : Service() {
                 // Constant bitrate smooths the data rate sent over WiFi.
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
+                // A surface encoder emits nothing while the screen is static.
+                // Re-encoding the last frame periodically keeps a trickle of
+                // data flowing, so the PC can treat silence as a dead link.
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LATENCY, 0)
                 }
@@ -259,6 +263,8 @@ class ScreenCaptureService : Service() {
         const val DEFAULT_FPS = 30
         // Sentinel for the "unlimited" option: encode at the display refresh rate.
         const val UNLIMITED_FPS = 0
+        // Must stay well below the PC receiver's stall timeout.
+        private const val REPEAT_FRAME_AFTER_US = 500_000L
         private const val NOTIFICATION_ID = 1
     }
 }

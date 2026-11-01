@@ -1,5 +1,6 @@
 package com.droidmirror
 
+import android.os.SystemClock
 import android.util.Log
 import java.io.IOException
 import java.io.OutputStream
@@ -12,7 +13,12 @@ class StreamSender {
     private var clientSocket: Socket? = null
     private var outputStream: OutputStream? = null
     private var monitorThread: Thread? = null
+    private var watchdogThread: Thread? = null
     private val broadcaster = DiscoveryBroadcaster()
+
+    /** When the in-flight write began (elapsedRealtime ms), or 0 when idle. */
+    @Volatile
+    private var writeStartedAt = 0L
 
     /**
      * Set once the PC disconnects (write failure or the monitor thread sees the
@@ -50,6 +56,37 @@ class StreamSender {
         outputStream = socket.getOutputStream()
         Log.i(TAG, "Accepted connection from ${socket.inetAddress?.hostAddress}")
         startDisconnectMonitor(socket)
+        startSendWatchdog(socket)
+    }
+
+    /**
+     * Java socket writes have no timeout: if the WiFi link silently dies, the
+     * write blocks until the kernel gives up on retransmits (15+ minutes),
+     * freezing the encoder loop and the PC's mirror the whole time. Closing
+     * the socket from here unblocks the write with an IOException instead.
+     */
+    private fun startSendWatchdog(socket: Socket) {
+        val t = Thread {
+            try {
+                while (!stopping && !connectionLost) {
+                    Thread.sleep(WATCHDOG_INTERVAL_MS)
+                    val started = writeStartedAt
+                    if (started != 0L &&
+                        SystemClock.elapsedRealtime() - started > SEND_STALL_TIMEOUT_MS
+                    ) {
+                        Log.w(TAG, "send blocked > ${SEND_STALL_TIMEOUT_MS}ms, closing stalled connection")
+                        connectionLost = true
+                        try { socket.close() } catch (_: IOException) {}
+                        break
+                    }
+                }
+            } catch (_: InterruptedException) {
+            }
+        }
+        t.isDaemon = true
+        t.name = "DroidMirror-SendWatchdog"
+        watchdogThread = t
+        t.start()
     }
 
     /**
@@ -82,18 +119,23 @@ class StreamSender {
     }
 
     fun send(data: ByteArray, offset: Int = 0, length: Int = data.size) {
+        writeStartedAt = SystemClock.elapsedRealtime()
         try {
             outputStream?.write(data, offset, length)
             outputStream?.flush()
         } catch (e: IOException) {
             Log.w(TAG, "send failed (PC disconnected?): ${e.message}")
             connectionLost = true
+        } finally {
+            writeStartedAt = 0L
         }
     }
 
     fun stop() {
         stopping = true
         broadcaster.stop()
+        watchdogThread?.interrupt()
+        watchdogThread = null
         try { outputStream?.close() } catch (_: IOException) {}
         try { clientSocket?.close() } catch (_: IOException) {}
         try { serverSocket?.close() } catch (_: IOException) {}
@@ -106,5 +148,7 @@ class StreamSender {
     companion object {
         const val PORT = 5000
         private const val TAG = "DroidMirror"
+        private const val WATCHDOG_INTERVAL_MS = 500L
+        private const val SEND_STALL_TIMEOUT_MS = 5_000L
     }
 }

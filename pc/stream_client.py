@@ -5,11 +5,19 @@ reports frames/status back via callbacks. Callbacks fire on the background
 thread, so callers must not touch UI widgets directly inside them.
 """
 
+import logging
 import socket
 import threading
 import time
 
 import av
+
+log = logging.getLogger(__name__)
+
+# Treat the link as dead after this long with no bytes at all. The phone
+# re-sends its last frame every 0.5s even on a static screen, so silence this
+# long means the WiFi link stalled without a FIN/RST ever reaching us.
+STALL_TIMEOUT_S = 5.0
 
 
 class StreamClient:
@@ -57,6 +65,7 @@ class StreamClient:
         # _stop_event even if Android never sends another byte.
         sock.settimeout(1.0)
         self._sock = sock
+        log.info("connected to %s:%d", ip, port)
         self.on_status("connected", "接続しました。デコード開始...")
 
         # Decode the raw Annex-B stream directly via a CodecContext + parser.
@@ -80,15 +89,25 @@ class StreamClient:
         # just the ones we display) and report it ~once a second.
         fps_count = 0
         fps_t0 = time.monotonic()
+        last_data = time.monotonic()
         try:
             while not self._stop_event.is_set():
                 try:
                     chunk = sock.recv(65536)
                 except socket.timeout:
+                    if time.monotonic() - last_data > STALL_TIMEOUT_S:
+                        log.warning(
+                            "no data for %.0fs, treating link as dead (%d bytes total)",
+                            STALL_TIMEOUT_S, total_bytes,
+                        )
+                        self.on_status("error", "ストリームが途絶えました（通信が止まっています）")
+                        return
                     continue
                 if not chunk:
+                    log.info("Android closed the stream (%d bytes total)", total_bytes)
                     self.on_status("stopped", "Android側がストリームを終了しました")
                     return
+                last_data = time.monotonic()
                 total_bytes += len(chunk)
 
                 # Split the byte stream into H.264 packets at NAL boundaries.
@@ -118,8 +137,16 @@ class StreamClient:
                         fps_t0 = now
         except OSError as e:
             if not self._stop_event.is_set():
+                log.warning("socket error: %s", e)
                 self.on_status("error", f"通信エラー: {e}")
                 return
+        except Exception as e:
+            # Anything else (e.g. a PyAV parse/convert error) would otherwise
+            # end this thread silently, leaving the UI "connected" with a
+            # frozen last frame and ignoring the phone's reconnect broadcasts.
+            log.exception("decode loop crashed")
+            self.on_status("error", f"デコードエラー: {e}")
+            return
         finally:
             try:
                 sock.close()
