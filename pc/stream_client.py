@@ -11,6 +11,7 @@ import threading
 import time
 
 import av
+from av.video.reformatter import VideoReformatter
 
 log = logging.getLogger(__name__)
 
@@ -20,21 +21,49 @@ log = logging.getLogger(__name__)
 STALL_TIMEOUT_S = 5.0
 
 
+def _low_delay_flag():
+    """AV_CODEC_FLAG_LOW_DELAY. PyAV 17 renamed the enum member from LOW_DELAY
+    to low_delay, so look up both rather than silently losing the flag."""
+    flags = av.codec.context.Flags
+    for name in ("low_delay", "LOW_DELAY"):
+        value = getattr(flags, name, None)
+        if value is not None:
+            return int(value)
+    return None
+
+
 class StreamClient:
     def __init__(self, on_frame, on_status, on_fps=None):
-        """on_frame(ndarray BGR24) and on_status(str, str) are called from the
-        background thread. status kinds: 'connecting', 'connected', 'error',
-        'stopped'. on_fps(float), if given, is called about once a second with
-        the measured decode frame rate."""
+        """on_frame(ndarray BGRA, src_w, src_h) and on_status(str, str) are
+        called from the background thread. The frame is a (h, w, 4) uint8 BGRA
+        array, already scaled to the size given to set_output_size() (full
+        resolution until then); src_w/src_h are the stream's own resolution.
+        status kinds: 'connecting', 'connected', 'error', 'stopped'.
+        on_fps(float), if given, is called about once a second with the
+        measured decode (receive) frame rate."""
         self.on_frame = on_frame
         self.on_status = on_status
         self.on_fps = on_fps
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._sock: socket.socket | None = None
+        self._output_size: tuple[int, int] | None = None
+
+    def set_output_size(self, size: tuple[int, int] | None) -> None:
+        """Scale frames to (width, height) before on_frame, or None for full
+        resolution. Safe to call from any thread; applies from the next frame.
+
+        Scaling here, on the decode thread with a reused multi-threaded
+        swscale context (~1 ms at phone resolution), keeps the per-frame
+        resize off the UI thread, where it used to cap the mirror's frame
+        rate."""
+        self._output_size = size
 
     def start(self, ip: str, port: int = 5000) -> None:
         self._stop_event.clear()
+        # A new session may have a different resolution: emit full-resolution
+        # frames until the UI picks the size for this stream.
+        self._output_size = None
         self._thread = threading.Thread(target=self._run, args=(ip, port), daemon=True)
         self._thread.start()
 
@@ -80,9 +109,14 @@ class StreamClient:
         except Exception:
             pass
         try:
-            codec.flags |= av.codec.context.Flags.LOW_DELAY
+            low_delay = _low_delay_flag()
+            if low_delay is not None:
+                codec.flags |= low_delay
         except Exception:
-            pass
+            log.warning("could not enable low-delay decoding", exc_info=True)
+        # Reused across frames so swscale keeps its context (and threads)
+        # instead of rebuilding them every frame (~5 ms -> ~1 ms).
+        reformatter = VideoReformatter()
 
         total_bytes = 0
         # Measure the real decode frame rate: count every decoded frame (not
@@ -126,7 +160,14 @@ class StreamClient:
                         continue
 
                 if latest is not None:
-                    self.on_frame(latest.to_ndarray(format="bgr24"))
+                    src_w, src_h = latest.width, latest.height
+                    out_w, out_h = self._output_size or (src_w, src_h)
+                    # BGRA (32bpp) is what Windows GDI blits natively.
+                    bgra = reformatter.reformat(
+                        latest, width=out_w, height=out_h, format="bgra",
+                        interpolation="AREA", threads=0,
+                    ).to_ndarray()
+                    self.on_frame(bgra, src_w, src_h)
 
                 if self.on_fps is not None:
                     now = time.monotonic()

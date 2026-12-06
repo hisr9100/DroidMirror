@@ -7,7 +7,8 @@
   waiting for the phone in the background. Quit from the tray menu.
 - Window 2 (MirrorWindow, tk.Toplevel): borderless video window. Shows the live
   frames, aspect-locked. Wheel = zoom, drag = move. Created on the first frame,
-  destroyed on disconnect.
+  destroyed on disconnect. On Windows the decode thread draws each frame
+  straight into it with GDI (GdiPresenter), bypassing Tk for video.
 """
 
 import ctypes
@@ -17,10 +18,12 @@ import logging.handlers
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 import autostart
@@ -37,10 +40,11 @@ except ImportError:
 PORT = 5000
 MIN_MIRROR_WIDTH = 160
 
-# Render-loop tick. Kept well below a frame interval (4ms ~= 250Hz ceiling) so
-# the display never caps the mirror's frame rate; the phone's chosen fps is the
-# real limit, including "unlimited" mode (the phone's display refresh rate, e.g.
-# 120Hz). Polling is cheap: it just drains two small queues.
+# UI poll tick for status / discovery / fps messages. Windows timers only tick
+# every ~15.6 ms, so this really runs at ~64 Hz, not 250 Hz. That is why video
+# frames do not go through here on Windows: the decode thread draws them
+# directly (GdiPresenter). Only the first frame, and every frame on the
+# PhotoImage fallback path, waits for this poll.
 POLL_INTERVAL_MS = 4
 
 # Win32 window-style constants, used to make the borderless mirror window
@@ -130,12 +134,160 @@ def _parse_geometry(geom: str):
         return None
 
 
+def _fit(w: int, h: int, area_w: int, area_h: int) -> tuple[int, int]:
+    """Largest size with w:h's aspect that fits in area_w x area_h."""
+    scale = min(area_w / w, area_h / h)
+    return max(1, round(w * scale)), max(1, round(h * scale))
+
+
+# ---------- Windows GDI frame presenter ----------
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", ctypes.c_uint32),
+        ("biWidth", ctypes.c_int32),
+        ("biHeight", ctypes.c_int32),
+        ("biPlanes", ctypes.c_uint16),
+        ("biBitCount", ctypes.c_uint16),
+        ("biCompression", ctypes.c_uint32),
+        ("biSizeImage", ctypes.c_uint32),
+        ("biXPelsPerMeter", ctypes.c_int32),
+        ("biYPelsPerMeter", ctypes.c_int32),
+        ("biClrUsed", ctypes.c_uint32),
+        ("biClrImportant", ctypes.c_uint32),
+    ]
+
+
+_BI_RGB = 0
+_DIB_RGB_COLORS = 0
+_SRCCOPY = 0x00CC0020
+_HALFTONE = 4
+
+
+def _load_gdi():
+    """Private user32/gdi32 handles with argtypes set, so we do not clobber
+    the shared ctypes.windll ones. None when not on Windows."""
+    if sys.platform != "win32":
+        return None, None
+    try:
+        user32 = ctypes.WinDLL("user32")
+        gdi32 = ctypes.WinDLL("gdi32")
+        vp, i, u = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint
+        user32.GetDC.restype = vp
+        user32.GetDC.argtypes = [vp]
+        user32.ReleaseDC.restype = i
+        user32.ReleaseDC.argtypes = [vp, vp]
+        gdi32.SetDIBitsToDevice.restype = i
+        gdi32.SetDIBitsToDevice.argtypes = [vp, i, i, u, u, i, i, u, u, vp, vp, u]
+        gdi32.StretchDIBits.restype = i
+        gdi32.StretchDIBits.argtypes = [vp, i, i, i, i, i, i, i, i, vp, vp, u, u]
+        gdi32.SetStretchBltMode.restype = i
+        gdi32.SetStretchBltMode.argtypes = [vp, i]
+        gdi32.SetBrushOrgEx.restype = i
+        gdi32.SetBrushOrgEx.argtypes = [vp, i, i, vp]
+        return user32, gdi32
+    except (OSError, AttributeError):
+        return None, None
+
+
+_user32, _gdi32 = _load_gdi()
+
+
+class GdiPresenter:
+    """Draws BGRA frames straight onto a window's client area with GDI.
+
+    present() is called from the decode thread. Drawing into another thread's
+    window with GDI sends that window no messages, so it cannot deadlock with
+    the Tk thread. This skips the old Tk path (numpy flip + PIL resize +
+    PhotoImage, ~44 ms per frame at phone resolution, ~16 fps) and the Tk
+    timer, which on Windows only ticks every ~15.6 ms.
+    """
+
+    def __init__(self, hwnd: int):
+        self._hwnd = hwnd
+        self._lock = threading.Lock()
+        self._area = (0, 0)
+        self._last = None   # last frame, redrawn after Tk repaints the canvas
+        self.presented = 0  # frames drawn, for the measured-fps readout
+
+    @classmethod
+    def create(cls, hwnd: int):
+        if _user32 is None or not hwnd:
+            return None
+        return cls(hwnd)
+
+    def set_area(self, width: int, height: int) -> None:
+        with self._lock:
+            self._area = (width, height)
+
+    def present(self, bgra) -> bool:
+        """Draw a frame now. Returns False once closed (window going away)."""
+        bgra = np.ascontiguousarray(bgra)
+        with self._lock:
+            if self._hwnd is None:
+                return False
+            self._last = bgra
+            self._draw(bgra)
+            self.presented += 1
+        return True
+
+    def redraw(self) -> None:
+        with self._lock:
+            if self._hwnd is not None and self._last is not None:
+                self._draw(self._last)
+
+    def close(self) -> None:
+        """Stop drawing. Call before the window is destroyed; waits for an
+        in-flight draw to finish."""
+        with self._lock:
+            self._hwnd = None
+            self._last = None
+
+    def _draw(self, bgra) -> None:
+        area_w, area_h = self._area
+        if area_w <= 1 or area_h <= 1:
+            return  # not laid out yet; redraw() runs on the first <Configure>
+        h, w = bgra.shape[:2]
+        header = _BITMAPINFOHEADER(
+            ctypes.sizeof(_BITMAPINFOHEADER), w, -h, 1, 32, _BI_RGB, 0, 0, 0, 0, 0
+        )  # negative height = top-down rows, matching the numpy layout
+        hdc = _user32.GetDC(self._hwnd)
+        if not hdc:
+            return
+        try:
+            bits = bgra.ctypes.data
+            if w <= area_w and h <= area_h and min(area_w - w, area_h - h) <= 2:
+                # Normal case: the decoder already scaled it for this window.
+                x, y = (area_w - w) // 2, (area_h - h) // 2
+                _gdi32.SetDIBitsToDevice(
+                    hdc, x, y, w, h, 0, 0, 0, h, bits, ctypes.byref(header), _DIB_RGB_COLORS
+                )
+            else:
+                # Still at an old size (first frame, or just after a zoom):
+                # stretch it until the decoder catches up with the new size.
+                dst_w, dst_h = _fit(w, h, area_w, area_h)
+                x, y = (area_w - dst_w) // 2, (area_h - dst_h) // 2
+                _gdi32.SetStretchBltMode(hdc, _HALFTONE)
+                _gdi32.SetBrushOrgEx(hdc, 0, 0, None)
+                _gdi32.StretchDIBits(
+                    hdc, x, y, dst_w, dst_h, 0, 0, w, h, bits, ctypes.byref(header),
+                    _DIB_RGB_COLORS, _SRCCOPY,
+                )
+        finally:
+            _user32.ReleaseDC(self._hwnd, hdc)
+
+
 class MirrorWindow(tk.Toplevel):
     """Borderless, aspect-locked video window."""
 
-    def __init__(self, master, aspect: float, initial_geometry, topmost: bool):
+    def __init__(self, master, src_size, initial_geometry, topmost: bool, on_draw_size=None):
+        """src_size is the stream's (width, height). on_draw_size((w, h)) is
+        called on the Tk thread whenever the size frames should be decoded to
+        changes (window created or zoomed)."""
         super().__init__(master)
-        self.aspect = aspect
+        self.src_w, self.src_h = src_size
+        self.aspect = self.src_w / self.src_h
+        self._on_draw_size = on_draw_size
         self._topmost = bool(topmost)
         # Title is invisible (no title bar) but is read by screen-share pickers
         # as the window's display name. Kept distinct from the control window's
@@ -150,10 +302,19 @@ class MirrorWindow(tk.Toplevel):
 
         self._photo = None      # keep a reference or Tk garbage-collects it
         self._image_id = None
+        self._fallback_shown = 0
         self._move_off = (0, 0)
 
         self._apply_initial_geometry(initial_geometry)
         self._force_app_window()
+
+        # Windows: the decode thread draws frames straight into the canvas.
+        # None elsewhere (or if GDI is unavailable): render() uses PhotoImage.
+        self.presenter = GdiPresenter.create(self.canvas.winfo_id())
+        # Tk repaints the (item-less) canvas black when it is resized or
+        # exposed; put the last frame back, and re-target the decoder's size.
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind("<Expose>", self._schedule_redraw)
 
         # Drag to move (title-bar-like), wheel to resize. Bound on both the
         # window and the canvas so the whole surface is interactive.
@@ -260,22 +421,55 @@ class MirrorWindow(tk.Toplevel):
 
     # ---------- rendering ----------
 
-    def render(self, frame_bgr):
+    @property
+    def frames_shown(self) -> int:
+        if self.presenter is not None:
+            return self.presenter.presented
+        return self._fallback_shown
+
+    def _on_canvas_configure(self, event):
+        if self.presenter is not None:
+            self.presenter.set_area(event.width, event.height)
+        if event.width > 1 and event.height > 1 and self._on_draw_size is not None:
+            # Decode straight to the on-screen size: no per-frame resize later.
+            self._on_draw_size(_fit(self.src_w, self.src_h, event.width, event.height))
+        self._schedule_redraw()
+
+    def _schedule_redraw(self, _event=None):
+        # after_idle: Tk's own canvas repaint is queued as an idle task too,
+        # ahead of this one, so the frame is drawn back over it.
+        if self.presenter is not None:
+            self.after_idle(self.presenter.redraw)
+
+    def destroy(self):
+        # Stop the decode thread drawing before the window handle goes away.
+        if self.presenter is not None:
+            self.presenter.close()
+        super().destroy()
+
+    def render(self, frame_bgra):
+        """Show a frame from the Tk thread (first frame, or no GDI)."""
+        if self.presenter is not None:
+            self.presenter.present(frame_bgra)
+            return
         canvas_w = self.canvas.winfo_width()
         canvas_h = self.canvas.winfo_height()
         if canvas_w <= 1 or canvas_h <= 1:
             return
-        h, w = frame_bgr.shape[:2]
+        h, w = frame_bgra.shape[:2]
         # Scale to fit the canvas while preserving aspect (canvas already matches
-        # the aspect, so this fills it with negligible letterboxing).
-        scale = min(canvas_w / w, canvas_h / h)
-        draw_w = max(1, round(w * scale))
-        draw_h = max(1, round(h * scale))
+        # the aspect, so this fills it with negligible letterboxing). Usually a
+        # no-op: the decoder already scaled the frame to this size.
+        draw_w, draw_h = _fit(w, h, canvas_w, canvas_h)
 
-        image = Image.fromarray(frame_bgr[:, :, ::-1])  # BGR -> RGB
-        image = image.resize((draw_w, draw_h), Image.Resampling.BILINEAR)
+        image = Image.frombuffer(
+            "RGB", (w, h), np.ascontiguousarray(frame_bgra), "raw", "BGRX", 0, 1
+        )
+        if (draw_w, draw_h) != (w, h):
+            image = image.resize((draw_w, draw_h), Image.Resampling.BILINEAR)
         photo = ImageTk.PhotoImage(image)
         self._photo = photo
+        self._fallback_shown += 1
 
         cx, cy = canvas_w // 2, canvas_h // 2
         if self._image_id is None:
@@ -309,9 +503,13 @@ class App(tk.Tk):
         self._aspect = None              # phone width / height, from first frame
         self._phone_fps = None           # phone's fps setting (0 = unlimited)
         self.mirror: MirrorWindow | None = None
+        # Set once the mirror exists: the decode thread then draws frames
+        # into it directly instead of queueing them for the Tk thread.
+        self._presenter: GdiPresenter | None = None
+        self._shown_sample = None        # (time, frames_shown) for display fps
 
         self.client = StreamClient(
-            on_frame=self._queue_frame,
+            on_frame=self._on_frame,
             on_status=self._queue_status,
             on_fps=self._queue_fps,
         )
@@ -451,17 +649,22 @@ class App(tk.Tk):
 
     # ---------- mirror window lifecycle ----------
 
-    def _ensure_mirror(self, aspect: float):
+    def _ensure_mirror(self, src_w: int, src_h: int):
         if self.mirror is not None:
             return
         self.mirror = MirrorWindow(
             self,
-            aspect=aspect,
+            src_size=(src_w, src_h),
             initial_geometry=self._settings.get("mirror_geometry"),
             topmost=self.topmost_var.get(),
+            on_draw_size=self.client.set_output_size,
         )
+        self._presenter = self.mirror.presenter
+        self._shown_sample = None
 
     def _destroy_mirror(self):
+        self._presenter = None
+        self._shown_sample = None
         if self.mirror is not None:
             # Capture geometry for next time before destroying.
             self._settings["mirror_geometry"] = self.mirror.current_geometry()
@@ -478,13 +681,21 @@ class App(tk.Tk):
 
     # ---------- background -> UI bridges ----------
 
-    def _queue_frame(self, frame_bgr):
+    def _on_frame(self, frame_bgra, src_w: int, src_h: int):
+        # Decode thread. Once the mirror exists, draw right here: no queue,
+        # no wait for the Tk timer, nothing on the Tk thread per frame.
+        presenter = self._presenter
+        if presenter is not None and presenter.present(frame_bgra):
+            return
+        self._queue_frame((frame_bgra, src_w, src_h))
+
+    def _queue_frame(self, item):
         try:
             self._frame_q.get_nowait()  # drop older frame, keep only the latest
         except queue.Empty:
             pass
         try:
-            self._frame_q.put_nowait(frame_bgr)
+            self._frame_q.put_nowait(item)
         except queue.Full:
             pass
 
@@ -523,11 +734,11 @@ class App(tk.Tk):
             self._update_fps(latest_fps)
 
         try:
-            frame_bgr = self._frame_q.get_nowait()
+            item = self._frame_q.get_nowait()
         except queue.Empty:
-            frame_bgr = None
-        if frame_bgr is not None:
-            self._render_frame(frame_bgr)
+            item = None
+        if item is not None:
+            self._render_frame(*item)
 
         self.after(POLL_INTERVAL_MS, self._poll)
 
@@ -545,27 +756,35 @@ class App(tk.Tk):
             self.fps_var.set("")
             self.status_var.set(message)
 
-    def _update_fps(self, fps: float):
+    def _update_fps(self, decode_fps: float):
         # Only in unlimited mode (phone fps == 0): at 30/60 the rate is fixed
         # and already known, so the measured number adds nothing.
-        if self._connecting and self._phone_fps == 0:
-            self.fps_var.set(f"実測: {fps:.1f} fps")
-        else:
+        if not (self._connecting and self._phone_fps == 0):
             self.fps_var.set("")
+            return
+        # Show what actually reaches the screen next to what arrives from the
+        # phone: a gap between the two means the PC side is the bottleneck.
+        now = time.monotonic()
+        shown = self.mirror.frames_shown if self.mirror is not None else 0
+        prev, self._shown_sample = self._shown_sample, (now, shown)
+        if prev is None or now <= prev[0] or shown < prev[1]:
+            self.fps_var.set(f"実測: 受信 {decode_fps:.1f} fps")
+            return
+        shown_fps = (shown - prev[1]) / (now - prev[0])
+        self.fps_var.set(f"実測: 表示 {shown_fps:.1f} fps / 受信 {decode_fps:.1f} fps")
 
-    def _render_frame(self, frame_bgr):
+    def _render_frame(self, frame_bgra, src_w: int, src_h: int):
         # Ignore stray frames left in the queue after a disconnect; otherwise the
         # leftover frame would recreate the mirror window we just destroyed.
         if not self._connecting:
             return
         if self._aspect is None:
-            h, w = frame_bgr.shape[:2]
-            self._aspect = w / h
-            log.info("first frame %dx%d", w, h)
-            self.status_var.set(f"ミラーリング中: {w}x{h}")
-            self._ensure_mirror(self._aspect)
+            self._aspect = src_w / src_h
+            log.info("first frame %dx%d", src_w, src_h)
+            self.status_var.set(f"ミラーリング中: {src_w}x{src_h}")
+            self._ensure_mirror(src_w, src_h)
         if self.mirror is not None:
-            self.mirror.render(frame_bgr)
+            self.mirror.render(frame_bgra)
 
     # ---------- shutdown ----------
 
@@ -590,6 +809,7 @@ class App(tk.Tk):
         self.destroy()
 
     def _destroy_mirror_silent(self):
+        self._presenter = None
         if self.mirror is not None:
             self.mirror.destroy()
             self.mirror = None
