@@ -19,6 +19,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.util.Log
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -138,7 +139,7 @@ class ScreenCaptureService : Service() {
             // display's own refresh rate (e.g. 90/120Hz) so MediaProjection can
             // push every frame it produces. The refresh rate is the real
             // hardware ceiling, so this is as fast as the phone can go.
-            val refreshRate = display.refreshRate.toInt().coerceAtLeast(60)
+            val refreshRate = maxRefreshRate(display)
             val effectiveFps = if (fps == UNLIMITED_FPS) refreshRate else fps
 
             // Scale the bit budget with the frame rate so the extra frames do
@@ -253,6 +254,27 @@ class ScreenCaptureService : Service() {
 
         Log.i(TAG, "runStreaming finished, stopping service")
         stopSelf()
+    }
+
+    /**
+     * Fastest refresh rate the panel supports at its current resolution.
+     *
+     * Display.refreshRate is the *current* rate, and adaptive (LTPO) panels
+     * such as the Pixel 8 Pro drop to 60Hz while idle, which is exactly when
+     * the user taps Start. Reading it then configured "unlimited" as 60fps /
+     * 14 Mbps on a 120Hz phone. The fastest mode is the real ceiling; the
+     * panel switches up to it as soon as content moves.
+     */
+    private fun maxRefreshRate(display: android.view.Display): Int {
+        val current = display.mode
+        val fastest = display.supportedModes
+            .filter {
+                it.physicalWidth == current.physicalWidth &&
+                    it.physicalHeight == current.physicalHeight
+            }
+            .maxOfOrNull { it.refreshRate }
+            ?: display.refreshRate
+        return fastest.roundToInt().coerceAtLeast(60)
     }
 
     companion object {
