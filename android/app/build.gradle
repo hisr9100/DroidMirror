@@ -8,6 +8,14 @@ plugins {
 def appVersion = rootProject.file('../VERSION').text.trim()
 def versionParts = appVersion.tokenize('.').collect { it as int }
 
+// Release signing. Android only installs an update over an existing app when
+// both are signed with the same key, so every published APK must use the one
+// release key. CI passes it in through these environment variables (see
+// .github/workflows/release.yml and scripts/setup-signing.ps1); without them
+// the release APK is built unsigned.
+def releaseKeystore = System.getenv('DROIDMIRROR_KEYSTORE_FILE')
+def hasReleaseKey = releaseKeystore != null && !releaseKeystore.isEmpty()
+
 android {
     namespace 'com.droidmirror'
     compileSdk 34
@@ -24,9 +32,23 @@ android {
         buildConfig true
     }
 
+    signingConfigs {
+        if (hasReleaseKey) {
+            release {
+                storeFile file(releaseKeystore)
+                storePassword System.getenv('DROIDMIRROR_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('DROIDMIRROR_KEY_ALIAS')
+                keyPassword System.getenv('DROIDMIRROR_KEY_PASSWORD')
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
+            if (hasReleaseKey) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 

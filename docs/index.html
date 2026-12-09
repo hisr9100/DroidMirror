@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DroidMirror - スマホの画面をPCに映すアプリ</title>
+<meta name="description" content="Androidスマホの画面を、Windows PCにリアルタイムで映すアプリ。同じWi-Fiにつなぐだけ、ケーブル不要。">
+<style>
+  :root {
+    --bg: #f5f7fa;
+    --card: #ffffff;
+    --text: #1f2933;
+    --muted: #5f6b7a;
+    --line: #e2e7ee;
+    --accent: #2f7fe0;
+    --accent-text: #ffffff;
+    --note-bg: #fff7e0;
+    --note-line: #f0d68a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14181d;
+      --card: #1e242b;
+      --text: #e6ebf0;
+      --muted: #a2adba;
+      --line: #313a44;
+      --accent: #4a92ea;
+      --note-bg: #2d2817;
+      --note-line: #6b5a24;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Hiragino Sans", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+    line-height: 1.7;
+  }
+  main { max-width: 920px; margin: 0 auto; padding: 32px 20px 48px; }
+  header { text-align: center; margin-bottom: 28px; }
+  h1 { font-size: 2rem; margin: 0 0 4px; }
+  .lead { color: var(--muted); margin: 0; }
+  .version { color: var(--muted); font-size: 0.9rem; margin-top: 6px; min-height: 1.5em; }
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media (max-width: 720px) { .cards { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 24px;
+  }
+  .card h2 { font-size: 1.2rem; margin: 0 0 12px; }
+  .step-no {
+    display: inline-block;
+    background: var(--accent);
+    color: var(--accent-text);
+    border-radius: 999px;
+    font-size: 0.85rem;
+    padding: 0 10px;
+    margin-right: 6px;
+    vertical-align: 2px;
+  }
+  .button {
+    display: block;
+    text-align: center;
+    background: var(--accent);
+    color: var(--accent-text);
+    text-decoration: none;
+    font-weight: bold;
+    font-size: 1.05rem;
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin: 12px 0;
+  }
+  .button:hover, .button:focus-visible { filter: brightness(1.08); }
+  .qr {
+    display: block;
+    width: 200px;
+    height: 200px;
+    margin: 8px auto;
+    background: #fff;
+    border-radius: 8px;
+  }
+  /* A QR code is no use on the phone itself: there the button does the job. */
+  @media (max-width: 720px) { .qr-block { display: none; } }
+  .qr-caption { text-align: center; color: var(--muted); font-size: 0.9rem; margin: 0; }
+  .note {
+    background: var(--note-bg);
+    border: 1px solid var(--note-line);
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-size: 0.92rem;
+    margin-top: 12px;
+  }
+  .note p { margin: 0 0 6px; }
+  .note p:last-child { margin-bottom: 0; }
+  ol { padding-left: 1.4em; margin: 8px 0 0; }
+  li { margin-bottom: 4px; }
+  section.more { margin-top: 28px; }
+  section.more h2 { font-size: 1.2rem; }
+  a { color: var(--accent); }
+  footer { text-align: center; color: var(--muted); font-size: 0.9rem; margin-top: 32px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>DroidMirror</h1>
+    <p class="lead">Androidスマホの画面を、Windows PCにリアルタイムで映すアプリです。<br>同じWi-Fiルーターにつなぐだけ。ケーブルは不要です。</p>
+    <p class="version" id="version"></p>
+  </header>
+
+  <div class="cards">
+    <section class="card">
+      <h2><span class="step-no">1</span>PCにアプリを入れる</h2>
+      <a class="button" href="https://github.com/hisr9100/DroidMirror/releases/latest/download/DroidMirror.exe">PC用アプリをダウンロード</a>
+      <p>ダウンロードした <b>DroidMirror.exe</b> をダブルクリックすれば起動します。インストールは不要です。</p>
+      <div class="note">
+        <p>「WindowsによってPCが保護されました」と出たら、<b>「詳細情報」→「実行」</b>を押します。</p>
+        <p>「Windows セキュリティの重要な警告」が出たら、<b>「アクセスを許可する」</b>を押します。</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2><span class="step-no">2</span>スマホにアプリを入れる</h2>
+      <div class="qr-block">
+        <img class="qr" src="apk-qr.svg" alt="スマホ用アプリのダウンロード用QRコード">
+        <p class="qr-caption">スマホのカメラで読み取ってください<br>（PCアプリの画面にも同じQRコードが出ます）</p>
+      </div>
+      <a class="button" href="https://github.com/hisr9100/DroidMirror/releases/latest/download/DroidMirror.apk">スマホ用アプリをダウンロード</a>
+      <div class="note">
+        <p>「有害な可能性があります」と出たら<b>「ダウンロード」</b>を押します。</p>
+        <p>ダウンロードしたファイルを開いて<b>「インストール」</b>。「不明なアプリ」の許可を求められたら、設定で許可して戻ります。</p>
+      </div>
+    </section>
+  </div>
+
+  <section class="card more">
+    <h2><span class="step-no">3</span>スマホの画面をPCに映す</h2>
+    <ol>
+      <li>PCアプリを起動したままにしておきます。</li>
+      <li>スマホで DroidMirror アプリを開き、<b>「Start」</b>を押します。</li>
+      <li>画面共有の確認で<b>「画面全体」</b>を選び、<b>「開始」</b>を押します。</li>
+      <li>数秒でPCにスマホの画面が映ります。PCとスマホは自動でつながります。</li>
+    </ol>
+  </section>
+
+  <section class="card more">
+    <h2>うまくいかないとき</h2>
+    <ul>
+      <li>PCとスマホが<b>同じルーター</b>につながっているか確認してください（ゲスト用Wi-Fiではつながりません）。</li>
+      <li>「バージョンが違う」と出たら、PCアプリの「スマホにアプリを入れる（QRコード）」から、同じバージョンのスマホアプリを入れ直してください。</li>
+      <li>そのほかの対処は <a href="https://github.com/hisr9100/DroidMirror#うまくいかないとき">説明書（README）</a> を見てください。</li>
+    </ul>
+  </section>
+
+  <footer>
+    <p>動作環境: Windows 11 / Android 10 以降</p>
+    <p><a href="https://github.com/hisr9100/DroidMirror">GitHub</a> ・ <a href="https://github.com/hisr9100/DroidMirror/releases">すべてのバージョン</a></p>
+  </footer>
+</main>
+<script>
+  // Show which version the buttons download. Purely informational: the page
+  // works the same if GitHub's API is unreachable.
+  fetch("https://api.github.com/repos/hisr9100/DroidMirror/releases/latest")
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (release) {
+      if (release && release.tag_name) {
+        document.getElementById("version").textContent = "最新版: " + release.tag_name;
+      }
+    })
+    .catch(function () {});
+</script>
+</body>
+</html>

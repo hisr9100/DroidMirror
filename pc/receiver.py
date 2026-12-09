@@ -33,6 +33,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 import autostart
+import phone_setup
 import single_instance
 import startmenu
 import version
@@ -545,6 +546,8 @@ class App(tk.Tk):
         self.minsize(320, 200)
 
         self._settings = load_settings()
+        # Nothing saved yet: the very first launch on this PC.
+        first_run = not self._settings
         saved_main = self._settings.get("main_geometry")
         if isinstance(saved_main, str) and saved_main:
             try:
@@ -575,6 +578,7 @@ class App(tk.Tk):
         )
         self.discovery = DiscoveryListener(on_hello=self._queue_hello)
         self._tray_icon = None
+        self._phone_setup: phone_setup.PhoneSetupDialog | None = None
 
         self._build_ui()
         self._fit_height()
@@ -600,6 +604,10 @@ class App(tk.Tk):
         # unreachable, so fall back to showing the window.
         if start_hidden and self._tray_icon is not None:
             self.withdraw()
+        elif first_run:
+            # Someone who just downloaded the PC app most likely has no phone
+            # app yet: offer the QR code right away.
+            self.after(300, self._open_phone_setup)
 
     def report_callback_exception(self, exc, val, tb):
         # Tk callback errors (e.g. inside _poll) would otherwise vanish.
@@ -698,6 +706,10 @@ class App(tk.Tk):
         )
         self.disconnect_button.pack(fill="x")
 
+        ttk.Button(
+            frame, text="スマホにアプリを入れる（QRコード）", command=self._open_phone_setup
+        ).pack(fill="x", pady=(8, 0))
+
         self.topmost_var = tk.BooleanVar(value=bool(self._settings.get("topmost", True)))
         ttk.Checkbutton(
             frame,
@@ -713,6 +725,14 @@ class App(tk.Tk):
             variable=self.autostart_var,
             command=self._on_autostart_toggle,
         ).pack(anchor="w", pady=(4, 0))
+
+    def _open_phone_setup(self):
+        dialog = self._phone_setup
+        if dialog is not None and dialog.winfo_exists():
+            dialog.show()
+            return
+        self._phone_setup = phone_setup.PhoneSetupDialog(self, __version__)
+        self._phone_setup.show()
 
     def _on_autostart_toggle(self):
         try:

@@ -27,3 +27,7 @@ pc/*.spec
 # OS
 .DS_Store
 Thumbs.db
+
+# Release signing keys (never commit)
+*.jks
+*.keystore

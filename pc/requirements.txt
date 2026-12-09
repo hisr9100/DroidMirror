@@ -2,3 +2,4 @@ av
 numpy
 Pillow
 pystray
+segno
