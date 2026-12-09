@@ -35,8 +35,10 @@ from PIL import Image, ImageDraw, ImageTk
 import autostart
 import single_instance
 import startmenu
+import version
 from discovery import DiscoveryListener
-from stream_client import StreamClient
+from stream_client import StreamClient, send_version_notice
+from version import __version__
 
 try:
     import pystray
@@ -54,6 +56,10 @@ MIN_MIRROR_WIDTH = 160
 # directly (GdiPresenter). Only the first frame, and every frame on the
 # PhotoImage fallback path, waits for this poll.
 POLL_INTERVAL_MS = 4
+
+# A refused phone keeps broadcasting until it hears from us; tell it again at
+# most this often.
+MISMATCH_RENOTIFY_S = 10.0
 
 # Win32 window-style constants, used to make the borderless mirror window
 # enumerable by Alt+Tab and screen-share pickers (Discord/Zoom).
@@ -560,6 +566,7 @@ class App(tk.Tk):
         # into it directly instead of queueing them for the Tk thread.
         self._presenter: GdiPresenter | None = None
         self._shown_sample = None        # (time, frames_shown) for display fps
+        self._mismatch_notice = None     # ((ip, phone version), time) last refused
 
         self.client = StreamClient(
             on_frame=self._on_frame,
@@ -570,6 +577,7 @@ class App(tk.Tk):
         self._tray_icon = None
 
         self._build_ui()
+        self._fit_height()
 
         # Migrate a stale autostart script (e.g. one without --background)
         # written by an older build to the current format.
@@ -608,7 +616,7 @@ class App(tk.Tk):
             pystray.MenuItem("終了", self._on_tray_quit),
         )
         self._tray_icon = pystray.Icon(
-            "DroidMirror", _make_tray_image(), "DroidMirror", menu
+            "DroidMirror", _make_tray_image(), f"DroidMirror {__version__}", menu
         )
         # pystray's run() blocks on its own message loop; keep it off the Tk
         # thread. Menu callbacks fire here, so they marshal back via after().
@@ -660,9 +668,21 @@ class App(tk.Tk):
         frame = ttk.Frame(self, padding=20)
         frame.pack(fill="both", expand=True)
 
+        # Packed first so it keeps its place when the window is small.
+        ttk.Label(frame, text=f"バージョン {__version__}", foreground="#888").pack(
+            side="bottom", anchor="e"
+        )
+
         self.status_var = tk.StringVar(value="スマホの共有を待機中...")
-        ttk.Label(frame, textvariable=self.status_var, foreground="#555").pack(
-            anchor="w", pady=(0, 4)
+        self.status_label = ttk.Label(frame, textvariable=self.status_var, foreground="#555")
+        self.status_label.pack(anchor="w", pady=(0, 4))
+
+        # Version mismatch with the phone; packed below the status only while
+        # there is one.
+        self.version_error_var = tk.StringVar(value="")
+        self.version_error_label = ttk.Label(
+            frame, textvariable=self.version_error_var, foreground="#c62828",
+            wraplength=370, justify="left",
         )
 
         # Measured frame rate, shown only in unlimited mode. This control
@@ -706,14 +726,68 @@ class App(tk.Tk):
 
     # ---------- connect / disconnect ----------
 
-    def _on_hello(self, ip: str, fps=None):
+    def _on_hello(self, ip: str, fps=None, phone_version=None):
         if self._connecting:
             return  # already connecting/connected; ignore repeat broadcasts
-        log.info("phone discovered at %s (fps=%s)", ip, fps)
+        if not version.compatible(__version__, phone_version):
+            self._on_version_mismatch(ip, phone_version)
+            return
+        self._set_version_error(None)
+        log.info("phone %s discovered at %s (fps=%s)", phone_version, ip, fps)
         self._phone_fps = fps
         self._set_connecting(True)
         self.status_var.set(f"{ip} を検出、接続中...")
         self.client.start(ip, PORT)
+
+    def _on_version_mismatch(self, ip: str, phone_version):
+        """Refuse a phone whose MAJOR.MINOR differs from ours (or that does not
+        say, i.e. an older app). Show why here, and tell the phone so it shows
+        the error too and stops sharing."""
+        key = (ip, phone_version)
+        now = time.monotonic()
+        last = self._mismatch_notice
+        # The phone repeats its hello every second until it hears from us.
+        if last is not None and last[0] == key and now - last[1] < MISMATCH_RENOTIFY_S:
+            return
+        first_time = last is None or last[0] != key
+        self._mismatch_notice = (key, now)
+        log.warning(
+            "phone at %s runs version %s, incompatible with ours (%s)",
+            ip, phone_version, __version__,
+        )
+        self._set_version_error(
+            "スマホアプリとバージョンが違うため接続できません"
+            f"（PC: {__version__} / スマホ: {phone_version or version.UNKNOWN}）。"
+            "両方のアプリを同じバージョンにしてください。"
+        )
+        if first_time and self.state() in ("withdrawn", "iconic"):
+            # Waiting in the tray: the user just started sharing on the
+            # phone and would otherwise see nothing happen.
+            self.deiconify()
+            self.lift()
+        threading.Thread(
+            target=send_version_notice, args=(ip, PORT), daemon=True,
+            name="DroidMirror-VersionNotice",
+        ).start()
+
+    def _set_version_error(self, message):
+        if not message:
+            self.version_error_var.set("")
+            self.version_error_label.pack_forget()
+            return
+        self.version_error_var.set(message)
+        if not self.version_error_label.winfo_manager():
+            self.version_error_label.pack(anchor="w", pady=(0, 8), after=self.status_label)
+        self._fit_height()
+
+    def _fit_height(self):
+        """Grow the window if its content no longer fits (e.g. a saved size
+        from before a line was added)."""
+        self.update_idletasks()
+        parsed = _parse_geometry(self.geometry())
+        need = self.winfo_reqheight()
+        if parsed is not None and parsed[1] < need:
+            self.geometry(f"{parsed[0]}x{need}")
 
     def _on_disconnect_clicked(self):
         log.info("disconnect clicked")
@@ -808,19 +882,19 @@ class App(tk.Tk):
     def _queue_status(self, kind: str, message: str):
         self._status_q.put((kind, message))
 
-    def _queue_hello(self, ip: str, fps=None):
-        self._hello_q.put((ip, fps))
+    def _queue_hello(self, ip: str, fps=None, phone_version=None):
+        self._hello_q.put((ip, fps, phone_version))
 
     def _queue_fps(self, fps: float):
         self._fps_q.put(fps)
 
     def _poll(self):
         try:
-            ip, fps = self._hello_q.get_nowait()
+            ip, fps, phone_version = self._hello_q.get_nowait()
         except queue.Empty:
             pass
         else:
-            self._on_hello(ip, fps)
+            self._on_hello(ip, fps, phone_version)
 
         while True:
             try:

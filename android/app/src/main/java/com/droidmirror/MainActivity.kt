@@ -3,6 +3,7 @@ package com.droidmirror
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.res.ColorStateList
 import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
 import android.os.Bundle
@@ -21,6 +22,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStart: Button
     private lateinit var btnStop: Button
     private lateinit var rgFrameRate: RadioGroup
+    private var defaultStatusColors: ColorStateList? = null
 
     private val prefs: SharedPreferences by lazy {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -47,6 +49,8 @@ class MainActivity : AppCompatActivity() {
         rgFrameRate = findViewById(R.id.rgFrameRate)
 
         tvIpAddress.text = getLocalIpAddress()
+        findViewById<TextView>(R.id.tvVersion).text = "バージョン ${AppVersion.name}"
+        defaultStatusColors = tvStatus.textColors
 
         // Restore the last-used frame rate, then persist it whenever the user
         // switches the radio button.
@@ -68,8 +72,32 @@ class MainActivity : AppCompatActivity() {
 
         btnStop.setOnClickListener {
             stopService(Intent(this, ScreenCaptureService::class.java))
-            tvStatus.text = "停止"
+            CaptureErrors.clear()
+            showStatus("停止")
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // Show a capture error (e.g. version mismatch with the PC) as it
+        // happens, or one that happened while this screen was not visible.
+        CaptureErrors.listener = { message -> runOnUiThread { showError(message) } }
+        CaptureErrors.last?.let { showError(it) }
+    }
+
+    override fun onStop() {
+        CaptureErrors.listener = null
+        super.onStop()
+    }
+
+    private fun showStatus(text: String) {
+        tvStatus.text = text
+        defaultStatusColors?.let { tvStatus.setTextColor(it) }
+    }
+
+    private fun showError(message: String) {
+        tvStatus.text = message
+        tvStatus.setTextColor(ERROR_COLOR)
     }
 
     private fun launchCaptureService(resultCode: Int, data: Intent) {
@@ -79,9 +107,10 @@ class MainActivity : AppCompatActivity() {
             putExtra(ScreenCaptureService.EXTRA_DATA, data)
             putExtra(ScreenCaptureService.EXTRA_FPS, fps)
         }
+        CaptureErrors.clear()
         startForegroundService(intent)
         val label = if (fps == UNLIMITED_FPS) "無制限" else "${fps}fps"
-        tvStatus.text = "PCからの接続待ち... ($label)"
+        showStatus("PCからの接続待ち... ($label)")
     }
 
     private fun fpsForChecked(checkedId: Int): Int = when (checkedId) {
@@ -122,5 +151,6 @@ class MainActivity : AppCompatActivity() {
         private const val PREFS_NAME = "droidmirror_prefs"
         private const val KEY_FPS = "frame_rate"
         private const val UNLIMITED_FPS = ScreenCaptureService.UNLIMITED_FPS
+        private const val ERROR_COLOR = 0xFFD32F2F.toInt()
     }
 }

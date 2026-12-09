@@ -12,15 +12,16 @@ HELLO_PREFIX = b"DROIDMIRROR_HELLO_V1"
 
 
 def _parse_hello(data: bytes):
-    """Validate a discovery datagram and extract the phone's fps setting.
+    """Validate a discovery datagram and extract the phone's settings.
 
-    Returns (is_hello, fps). fps is the phone's chosen frame rate (0 means
-    unlimited) parsed from an optional ``|fps=<n>`` suffix, or None when the
-    datagram is a bare V1 hello that carries no fps field (older phones).
+    Returns (is_hello, fps, version). fps is the phone's chosen frame rate
+    (0 means unlimited) from an optional ``|fps=<n>`` field; version is its
+    app version from ``|ver=<x.y.z>``. Each is None when absent (older
+    phones).
     """
     if not data.startswith(HELLO_PREFIX):
-        return False, None
-    fps = None
+        return False, None, None
+    fps = version = None
     for part in data.decode("ascii", "ignore").split("|")[1:]:
         key, _, val = part.partition("=")
         if key == "fps":
@@ -28,14 +29,17 @@ def _parse_hello(data: bytes):
                 fps = int(val)
             except ValueError:
                 fps = None
-    return True, fps
+        elif key == "ver":
+            version = val.strip() or None
+    return True, fps, version
 
 
 class DiscoveryListener:
     def __init__(self, on_hello):
-        """on_hello(ip: str, fps) is called from the background thread whenever
-        a phone announces itself. fps is the phone's frame rate (0 = unlimited)
-        or None when unknown."""
+        """on_hello(ip: str, fps, version) is called from the background thread
+        whenever a phone announces itself. fps is the phone's frame rate
+        (0 = unlimited) and version its app version; either is None when
+        unknown."""
         self.on_hello = on_hello
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -64,8 +68,8 @@ class DiscoveryListener:
                     data, addr = sock.recvfrom(1024)
                 except socket.timeout:
                     continue
-                is_hello, fps = _parse_hello(data)
+                is_hello, fps, version = _parse_hello(data)
                 if is_hello:
-                    self.on_hello(addr[0], fps)
+                    self.on_hello(addr[0], fps, version)
         finally:
             sock.close()

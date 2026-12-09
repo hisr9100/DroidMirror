@@ -60,6 +60,13 @@ class StreamSender {
     /** Invoked from a background thread when the PC has reconnected; the encoder should emit a keyframe. */
     var onReconnected: (() -> Unit)? = null
 
+    /**
+     * Invoked from a background thread when the PC that reconnected runs an
+     * incompatible version (its version, or null if unknown). On the first
+     * connection waitForConnection() throws [VersionMismatchException] instead.
+     */
+    var onVersionMismatch: ((String?) -> Unit)? = null
+
     /** Blocks until the PC connects. Call from a background thread.
      *  [fps] is the chosen frame rate (0 = unlimited), announced in the
      *  discovery broadcast so the PC can report the measured rate. */
@@ -78,7 +85,43 @@ class StreamSender {
         broadcaster.start(fps)
         val socket = server.accept()
         broadcaster.stop()
+        checkPcVersion(socket)
         attach(socket)
+    }
+
+    /**
+     * The PC's first line names its version. Close [socket] and throw
+     * [VersionMismatchException] unless it is compatible with ours; an older
+     * PC app sends no such line, which counts as incompatible.
+     */
+    private fun checkPcVersion(socket: Socket) {
+        val pcVersion = readPcVersion(socket)
+        if (!AppVersion.isCompatible(pcVersion)) {
+            Log.w(TAG, "PC version ${pcVersion ?: "unknown"} is incompatible with ${AppVersion.name}")
+            try { socket.close() } catch (_: IOException) {}
+            throw VersionMismatchException(pcVersion)
+        }
+        Log.i(TAG, "PC version $pcVersion")
+    }
+
+    private fun readPcVersion(socket: Socket): String? {
+        val line = StringBuilder()
+        try {
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+            // Byte by byte, so nothing after the line is consumed here.
+            val input = socket.getInputStream()
+            while (line.length < MAX_CONTROL_LINE) {
+                val b = input.read()
+                if (b < 0 || b == '\n'.code) break
+                line.append(b.toChar())
+            }
+        } catch (e: IOException) {
+            Log.i(TAG, "No version line from the PC: ${e.message}")
+            return null
+        } finally {
+            try { socket.soTimeout = 0 } catch (_: IOException) {}
+        }
+        return AppVersion.parsePcHello(line.toString().trim())
     }
 
     /** Make [socket] the live connection. False if we are already stopping. */
@@ -137,11 +180,18 @@ class StreamSender {
                 broadcaster.start(fps)
                 val socket = server.accept()
                 broadcaster.stop()
+                checkPcVersion(socket)
                 // Before the connection goes live, so no stale P-frame slips out.
                 awaitingKeyFrame = true
                 if (attach(socket)) {
                     Log.i(TAG, "PC reconnected")
                     onReconnected?.invoke()
+                }
+            } catch (e: VersionMismatchException) {
+                if (!stopping) {
+                    connectionLost = true
+                    onVersionMismatch?.invoke(e.pcVersion)
+                    onDisconnect?.invoke()
                 }
             } catch (e: IOException) {
                 broadcaster.stop()
@@ -187,22 +237,29 @@ class StreamSender {
     }
 
     /**
-     * Watches the PC connection for a close. The PC sends nothing except a
-     * single [RECONNECT_REQUEST] byte right before it closes to reconnect, so
-     * read() simply blocks until then and returns -1 (FIN) or throws (RST).
-     * This detects a PC-side disconnect even when the screen is static and no
-     * frames are flowing, which a write-only check misses.
+     * Watches the PC connection for a close. After its version line the PC
+     * sends nothing except a [RECONNECT_REQUEST] line right before it closes
+     * to reconnect, so read() simply blocks until then and returns -1 (FIN)
+     * or throws (RST). This detects a PC-side disconnect even when the screen
+     * is static and no frames are flowing, which a write-only check misses.
      */
     private fun startDisconnectMonitor(conn: Connection) {
         val t = Thread {
             try {
                 val input = conn.socket.getInputStream()
                 val buf = ByteArray(256)
+                val line = StringBuilder()
                 while (!stopping) {
                     val n = input.read(buf)
                     if (n < 0) break
                     for (i in 0 until n) {
-                        if (buf[i] == RECONNECT_REQUEST) conn.reconnectRequested = true
+                        val c = buf[i].toInt()
+                        if (c == '\n'.code) {
+                            if (line.toString().trim() == RECONNECT_REQUEST) conn.reconnectRequested = true
+                            line.setLength(0)
+                        } else if (line.length < MAX_CONTROL_LINE) {
+                            line.append(c.toChar())
+                        }
                     }
                 }
             } catch (e: IOException) {
@@ -276,7 +333,10 @@ class StreamSender {
         private const val SEND_STALL_TIMEOUT_MS = 5_000L
         /** How long to keep sharing while the PC reconnects. */
         private const val RECONNECT_TIMEOUT_MS = 15_000
-        /** Sent by the PC right before it closes, to reconnect rather than end sharing. */
-        private const val RECONNECT_REQUEST = 'R'.code.toByte()
+        /** Line the PC sends right before it closes, to reconnect rather than end sharing. */
+        private const val RECONNECT_REQUEST = "RECONNECT"
+        /** How long the PC has to send its version line after connecting. */
+        private const val HANDSHAKE_TIMEOUT_MS = 3_000
+        private const val MAX_CONTROL_LINE = 256
     }
 }

@@ -20,6 +20,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.util.Log
+import android.widget.Toast
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -83,6 +84,7 @@ class ScreenCaptureService : Service() {
             Log.i(TAG, "PC reconnected -> requesting a keyframe")
             requestKeyFrame()
         }
+        sender.onVersionMismatch = { pcVersion -> reportVersionMismatch(pcVersion) }
 
         running = true
         streamJob = scope.launch { runStreaming() }
@@ -251,6 +253,8 @@ class ScreenCaptureService : Service() {
             if (sender.connectionLost) {
                 Log.i(TAG, "PC disconnected, stopping screen capture")
             }
+        } catch (e: VersionMismatchException) {
+            reportVersionMismatch(e.pcVersion)
         } catch (e: Exception) {
             // During teardown the codec is released while dequeueOutputBuffer is
             // blocking, which throws IllegalStateException. That is expected when
@@ -264,6 +268,20 @@ class ScreenCaptureService : Service() {
 
         Log.i(TAG, "runStreaming finished, stopping service")
         stopSelf()
+    }
+
+    /**
+     * The PC runs an incompatible version: sharing ends (the caller stops the
+     * service). Shown on the app screen, and as a toast since the user is
+     * usually in another app by now. Called from a background thread.
+     */
+    private fun reportVersionMismatch(pcVersion: String?) {
+        val message = AppVersion.mismatchMessage(pcVersion)
+        Log.w(TAG, message)
+        CaptureErrors.report(message)
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+        }
     }
 
     /** Ask the encoder for a keyframe on its next frame. Called off the encoder thread. */

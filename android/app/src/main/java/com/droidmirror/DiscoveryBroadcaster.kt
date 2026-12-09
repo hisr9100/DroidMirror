@@ -24,9 +24,10 @@ class DiscoveryBroadcaster {
                 socket = DatagramSocket()
                 socket.broadcast = true
                 // Append the chosen fps (0 = unlimited) so the PC can show the
-                // measured frame rate in unlimited mode. The base token stays a
+                // measured frame rate in unlimited mode, and our version so it
+                // can refuse an incompatible phone. The base token stays a
                 // prefix so older receivers that match it still discover us.
-                val payload = "$MESSAGE|fps=$fps".toByteArray()
+                val payload = "$MESSAGE|fps=$fps|ver=${AppVersion.name}".toByteArray()
                 val address = InetAddress.getByName("255.255.255.255")
                 val packet = DatagramPacket(payload, payload.size, address, PORT)
                 while (running) {

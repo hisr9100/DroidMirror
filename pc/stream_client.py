@@ -13,6 +13,8 @@ import time
 import av
 from av.video.reformatter import VideoReformatter
 
+from version import __version__
+
 log = logging.getLogger(__name__)
 
 # Treat the link as dead after this long with no bytes at all. The phone
@@ -20,10 +22,13 @@ log = logging.getLogger(__name__)
 # long means the WiFi link stalled without a FIN/RST ever reaching us.
 STALL_TIMEOUT_S = 5.0
 
+# First line sent to the phone on every connection: our version. The phone
+# refuses (and stops sharing) when MAJOR.MINOR differ from its own.
+PC_HELLO = f"DROIDMIRROR_PC|ver={__version__}\n".encode("ascii", "replace")
 # Sent to the phone right before closing to reconnect. The phone then keeps
 # sharing and waits for us, instead of ending the session as it does when we
 # simply close. Phones without this support just see a close.
-RECONNECT_REQUEST = b"R"
+RECONNECT_REQUEST = b"RECONNECT\n"
 # After asking to reconnect, wait this long for the phone to close its side
 # before dropping the old connection ourselves (e.g. the link is stalled).
 RECONNECT_CLOSE_WAIT_S = 2.0
@@ -188,6 +193,8 @@ class StreamClient:
         fps_t0 = time.monotonic()
         last_data = time.monotonic()
         try:
+            # Our version first: the phone waits for it before it streams.
+            sock.sendall(PC_HELLO)
             while not self._stop_event.is_set():
                 try:
                     chunk = sock.recv(65536)
@@ -289,3 +296,27 @@ class StreamClient:
                 if self._stop_event.wait(1):
                     return None
         return None
+
+
+def send_version_notice(ip: str, port: int = 5000, timeout_s: float = 3.0) -> bool:
+    """Tell a phone with an incompatible version why we will not stream from
+    it: connect, send our version line, and hang up. A current phone app then
+    shows the mismatch and stops sharing; an older one just sees the PC hang
+    up and stops sharing too. Blocks up to ~2 * timeout_s, so call it off the
+    UI thread. False if the phone could not be reached."""
+    try:
+        with socket.create_connection((ip, port), timeout=timeout_s) as sock:
+            sock.sendall(PC_HELLO)
+            sock.shutdown(socket.SHUT_WR)
+            # Wait for the phone to hang up first, so it surely reads our line
+            # before we close. An older phone streams video meanwhile: drop it.
+            deadline = time.monotonic() + timeout_s
+            try:
+                while time.monotonic() < deadline and sock.recv(65536):
+                    pass
+            except socket.timeout:
+                pass
+    except OSError as e:
+        log.info("could not tell %s:%d about the version mismatch: %s", ip, port, e)
+        return False
+    return True

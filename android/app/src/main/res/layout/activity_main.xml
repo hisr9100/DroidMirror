@@ -100,6 +100,15 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="待機中"
-        android:textSize="14sp" />
+        android:textSize="14sp"
+        android:gravity="center" />
+
+    <TextView
+        android:id="@+id/tvVersion"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:textSize="12sp"
+        android:alpha="0.6"
+        android:layout_marginTop="32dp" />
 
 </LinearLayout>

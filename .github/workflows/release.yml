@@ -6,7 +6,22 @@ on:
       - "v*.*.*"
 
 jobs:
+  # PC and phone check each other's version, so a release whose tag and
+  # VERSION file disagree would ship apps that report the wrong one.
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches VERSION file
+        run: |
+          file_version="$(tr -d '[:space:]' < VERSION)"
+          if [ "v${file_version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match VERSION (${file_version})"
+            exit 1
+          fi
+
   build-apk:
+    needs: check-version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +41,7 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
 
   build-exe:
+    needs: check-version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +54,7 @@ jobs:
           pip install pyinstaller
         working-directory: pc
       - name: Build exe
-        run: pyinstaller --onefile --windowed --name DroidMirror receiver.py
+        run: pyinstaller --onefile --windowed --name DroidMirror --add-data "../VERSION;." receiver.py
         working-directory: pc
       - uses: actions/upload-artifact@v4
         with:

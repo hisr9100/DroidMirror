@@ -3,6 +3,11 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+// The app version lives in the repository's VERSION file, shared with the PC
+// receiver. PC and phone refuse to work together when MAJOR.MINOR differ.
+def appVersion = rootProject.file('../VERSION').text.trim()
+def versionParts = appVersion.tokenize('.').collect { it as int }
+
 android {
     namespace 'com.droidmirror'
     compileSdk 34
@@ -11,8 +16,12 @@ android {
         applicationId "com.droidmirror"
         minSdk 29
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]
+        versionName appVersion
+    }
+
+    buildFeatures {
+        buildConfig true
     }
 
     buildTypes {
