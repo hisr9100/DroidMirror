@@ -20,6 +20,16 @@ log = logging.getLogger(__name__)
 # long means the WiFi link stalled without a FIN/RST ever reaching us.
 STALL_TIMEOUT_S = 5.0
 
+# Sent to the phone right before closing to reconnect. The phone then keeps
+# sharing and waits for us, instead of ending the session as it does when we
+# simply close. Phones without this support just see a close.
+RECONNECT_REQUEST = b"R"
+# After asking to reconnect, wait this long for the phone to close its side
+# before dropping the old connection ourselves (e.g. the link is stalled).
+RECONNECT_CLOSE_WAIT_S = 2.0
+# Keep trying to connect again for this long. The phone waits 15 s for us.
+RECONNECT_TIMEOUT_S = 10.0
+
 
 def _low_delay_flag():
     """AV_CODEC_FLAG_LOW_DELAY. PyAV 17 renamed the enum member from LOW_DELAY
@@ -48,6 +58,8 @@ class StreamClient:
         self._stop_event = threading.Event()
         self._sock: socket.socket | None = None
         self._output_size: tuple[int, int] | None = None
+        self._reconnect_event = threading.Event()
+        self._reconnect_at = 0.0
 
     def set_output_size(self, size: tuple[int, int] | None) -> None:
         """Scale frames to (width, height) before on_frame, or None for full
@@ -59,8 +71,40 @@ class StreamClient:
         rate."""
         self._output_size = size
 
+    @property
+    def is_streaming(self) -> bool:
+        """True while connected and not already reconnecting."""
+        return self._sock is not None and not self._reconnect_event.is_set()
+
+    def reconnect(self) -> bool:
+        """Drop the connection and connect to the same phone again, without
+        ending its screen sharing. Safe from any thread. False when there is
+        no live connection to reconnect.
+
+        Sends RECONNECT_REQUEST and half-closes. The phone sees the byte, then
+        EOF, closes its side and waits for us; frames keep arriving (and
+        showing) until that close reaches the decode thread, which then
+        connects again on its own."""
+        sock = self._sock
+        if sock is None or self._stop_event.is_set() or self._reconnect_event.is_set():
+            return False
+        log.info("reconnect requested")
+        self._reconnect_at = time.monotonic()
+        self._reconnect_event.set()
+        try:
+            sock.sendall(RECONNECT_REQUEST)
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            # Already broken: drop it now and let the decode thread reconnect.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return True
+
     def start(self, ip: str, port: int = 5000) -> None:
         self._stop_event.clear()
+        self._reconnect_event.clear()
         # A new session may have a different resolution: emit full-resolution
         # frames until the UI picks the size for this stream.
         self._output_size = None
@@ -88,7 +132,26 @@ class StreamClient:
         if sock is None:
             self.on_status("stopped", "接続待機を中止しました")
             return
+        while self._stream(sock, ip, port):
+            # reconnect(): the phone kept sharing and is waiting for us.
+            self._reconnect_event.clear()
+            log.info("reconnecting to %s:%d", ip, port)
+            self.on_status("connecting", "再接続中...")
+            sock = self._connect_with_retry(ip, port, timeout_s=RECONNECT_TIMEOUT_S)
+            if sock is None:
+                if self._stop_event.is_set():
+                    self.on_status("stopped", "切断しました")
+                else:
+                    log.warning("reconnect to %s:%d failed", ip, port)
+                    self.on_status(
+                        "error", "再接続できませんでした（スマホ側の共有が終了しています）"
+                    )
+                return
 
+    def _stream(self, sock: socket.socket, ip: str, port: int) -> bool:
+        """Decode one connection until it ends. Returns True when it ended
+        because reconnect() asked for it, so the caller connects again;
+        otherwise the session is over and its final status is reported."""
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         # A read timeout lets the recv loop wake up periodically to check
         # _stop_event even if Android never sends another byte.
@@ -129,18 +192,28 @@ class StreamClient:
                 try:
                     chunk = sock.recv(65536)
                 except socket.timeout:
-                    if time.monotonic() - last_data > STALL_TIMEOUT_S:
+                    now = time.monotonic()
+                    if (
+                        self._reconnect_event.is_set()
+                        and now - self._reconnect_at > RECONNECT_CLOSE_WAIT_S
+                    ):
+                        log.warning("phone did not close for the reconnect; dropping the link")
+                        return True
+                    if now - last_data > STALL_TIMEOUT_S:
                         log.warning(
                             "no data for %.0fs, treating link as dead (%d bytes total)",
                             STALL_TIMEOUT_S, total_bytes,
                         )
                         self.on_status("error", "ストリームが途絶えました（通信が止まっています）")
-                        return
+                        return False
                     continue
                 if not chunk:
+                    if self._reconnect_event.is_set():
+                        log.info("phone closed for the reconnect (%d bytes total)", total_bytes)
+                        return True
                     log.info("Android closed the stream (%d bytes total)", total_bytes)
                     self.on_status("stopped", "Android側がストリームを終了しました")
-                    return
+                    return False
                 last_data = time.monotonic()
                 total_bytes += len(chunk)
 
@@ -178,16 +251,19 @@ class StreamClient:
                         fps_t0 = now
         except OSError as e:
             if not self._stop_event.is_set():
+                if self._reconnect_event.is_set():
+                    log.info("link dropped for the reconnect: %s", e)
+                    return True
                 log.warning("socket error: %s", e)
                 self.on_status("error", f"通信エラー: {e}")
-                return
+                return False
         except Exception as e:
             # Anything else (e.g. a PyAV parse/convert error) would otherwise
             # end this thread silently, leaving the UI "connected" with a
             # frozen last frame and ignoring the phone's reconnect broadcasts.
             log.exception("decode loop crashed")
             self.on_status("error", f"デコードエラー: {e}")
-            return
+            return False
         finally:
             try:
                 sock.close()
@@ -195,14 +271,21 @@ class StreamClient:
                 pass
             self._sock = None
 
-        if self._stop_event.is_set():
-            self.on_status("stopped", "切断しました")
+        self.on_status("stopped", "切断しました")
+        return False
 
-    def _connect_with_retry(self, ip: str, port: int) -> socket.socket | None:
+    def _connect_with_retry(
+        self, ip: str, port: int, timeout_s: float | None = None
+    ) -> socket.socket | None:
+        """Connect, retrying every second until stop() (or, with timeout_s,
+        until that long has passed). None when it gave up."""
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
         while not self._stop_event.is_set():
             try:
                 return socket.create_connection((ip, port), timeout=5)
             except OSError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
                 if self._stop_event.wait(1):
                     return None
         return None

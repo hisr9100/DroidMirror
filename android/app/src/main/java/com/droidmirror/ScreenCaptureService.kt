@@ -14,6 +14,7 @@ import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -29,6 +30,7 @@ import kotlinx.coroutines.launch
 class ScreenCaptureService : Service() {
 
     private var mediaProjection: MediaProjection? = null
+    @Volatile
     private var encoder: MediaCodec? = null
     private var virtualDisplay: VirtualDisplay? = null
     private val sender = StreamSender()
@@ -73,6 +75,13 @@ class ScreenCaptureService : Service() {
         sender.onDisconnect = {
             Log.i(TAG, "PC disconnected -> stopping service (same as STOP)")
             stopSelf()
+        }
+        // The PC's 再接続 keeps the capture running; its new decoder can only
+        // start from a keyframe, so ask for one now rather than at the next
+        // periodic one (up to KEY_I_FRAME_INTERVAL away).
+        sender.onReconnected = {
+            Log.i(TAG, "PC reconnected -> requesting a keyframe")
+            requestKeyFrame()
         }
 
         running = true
@@ -219,10 +228,11 @@ class ScreenCaptureService : Service() {
                             buffer.position(bufferInfo.offset)
                             buffer.get(data)
                             val isConfig = bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                            val isKeyFrame = bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                             if (isConfig) {
                                 Log.i(TAG, "Sending codec config (SPS/PPS), ${data.size} bytes")
                             }
-                            sender.send(data)
+                            sender.send(data, isConfig, isKeyFrame)
                             frameCount++
                             totalBytes += data.size
                             if (frameCount == 1 || frameCount % 60 == 0) {
@@ -254,6 +264,18 @@ class ScreenCaptureService : Service() {
 
         Log.i(TAG, "runStreaming finished, stopping service")
         stopSelf()
+    }
+
+    /** Ask the encoder for a keyframe on its next frame. Called off the encoder thread. */
+    private fun requestKeyFrame() {
+        val codec = encoder ?: return
+        try {
+            codec.setParameters(Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            })
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "keyframe request failed: ${e.message}")
+        }
     }
 
     /**

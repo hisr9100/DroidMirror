@@ -6,7 +6,8 @@
   (X / Alt+F4) hides it to the system tray instead of quitting, so it keeps
   waiting for the phone in the background. Quit from the tray menu.
 - Window 2 (MirrorWindow, tk.Toplevel): borderless video window. Shows the live
-  frames, aspect-locked. Wheel = zoom, drag = move. Created on the first frame,
+  frames, aspect-locked. Wheel = zoom, drag = move, right-click = menu
+  (メニュー = show window 1 / 再接続 / 切断). Created on the first frame, kept across a 再接続,
   destroyed on disconnect. On Windows the decode thread draws each frame
   straight into it with GDI (GdiPresenter), bypassing Tk for video.
 
@@ -287,14 +288,23 @@ class GdiPresenter:
 class MirrorWindow(tk.Toplevel):
     """Borderless, aspect-locked video window."""
 
-    def __init__(self, master, src_size, initial_geometry, topmost: bool, on_draw_size=None):
+    def __init__(
+        self, master, src_size, initial_geometry, topmost: bool, on_draw_size=None,
+        on_show_main=None, on_reconnect=None, on_disconnect=None, can_reconnect=None,
+    ):
         """src_size is the stream's (width, height). on_draw_size((w, h)) is
         called on the Tk thread whenever the size frames should be decoded to
-        changes (window created or zoomed)."""
+        changes (window created or zoomed). on_show_main() / on_reconnect() /
+        on_disconnect() run from the right-click menu; can_reconnect() says
+        whether 再接続 is available right now."""
         super().__init__(master)
         self.src_w, self.src_h = src_size
         self.aspect = self.src_w / self.src_h
         self._on_draw_size = on_draw_size
+        self._on_show_main = on_show_main
+        self._on_reconnect = on_reconnect
+        self._on_disconnect = on_disconnect
+        self._can_reconnect = can_reconnect
         self._topmost = bool(topmost)
         # Title is invisible (no title bar) but is read by screen-share pickers
         # as the window's display name. Kept distinct from the control window's
@@ -331,6 +341,42 @@ class MirrorWindow(tk.Toplevel):
             w.bind("<MouseWheel>", self._on_wheel)        # Windows / macOS
             w.bind("<Button-4>", self._on_wheel_linux_up)  # X11 scroll up
             w.bind("<Button-5>", self._on_wheel_linux_dn)  # X11 scroll down
+
+        # Right-click menu. Bound on the window only: the canvas's bindtags
+        # include its toplevel, so binding both would pop the menu twice.
+        self._menu = tk.Menu(self, tearoff=0)
+        self._menu.add_command(
+            label="メニュー", command=lambda: self._run_menu_action(self._on_show_main)
+        )
+        self._menu.add_command(
+            label="再接続", command=lambda: self._run_menu_action(self._on_reconnect)
+        )
+        self._reconnect_index = self._menu.index("end")
+        self._menu.add_separator()
+        self._menu.add_command(
+            label="切断", command=lambda: self._run_menu_action(self._on_disconnect)
+        )
+        self.bind("<Button-3>", self._show_menu)
+
+    # ---------- right-click menu ----------
+
+    def _show_menu(self, event):
+        available = self._can_reconnect is None or self._can_reconnect()
+        self._menu.entryconfigure(
+            self._reconnect_index, state="normal" if available else "disabled"
+        )
+        try:
+            self._menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                self._menu.grab_release()
+            except tk.TclError:
+                pass  # window already gone
+
+    def _run_menu_action(self, callback):
+        # Run once the menu has closed: 切断 destroys this window and its menu.
+        if callback is not None:
+            self.master.after_idle(callback)
 
     # ---------- geometry ----------
 
@@ -674,6 +720,17 @@ class App(tk.Tk):
         self._teardown_session()
         self.status_var.set("スマホの共有を待機中...")
 
+    def _on_reconnect_clicked(self):
+        # The mirror window stays up showing the last frame; the client
+        # reports "connecting" then "connected" (or "error" if the phone has
+        # stopped sharing, which closes the mirror as any session end does).
+        if not self.client.reconnect():
+            return
+        log.info("reconnect clicked")
+        self.status_var.set("再接続中...")
+        self.fps_var.set("")
+        self._shown_sample = None
+
     def _teardown_session(self):
         self.client.stop()
         self._destroy_mirror()
@@ -701,6 +758,12 @@ class App(tk.Tk):
             initial_geometry=self._settings.get("mirror_geometry"),
             topmost=self.topmost_var.get(),
             on_draw_size=self.client.set_output_size,
+            # Only brings the control window up (also out of the tray); the
+            # mirror stays open and keeps streaming.
+            on_show_main=self._show_window,
+            on_reconnect=self._on_reconnect_clicked,
+            on_disconnect=self._on_disconnect_clicked,
+            can_reconnect=lambda: self.client.is_streaming,
         )
         self._presenter = self.mirror.presenter
         self._shown_sample = None
