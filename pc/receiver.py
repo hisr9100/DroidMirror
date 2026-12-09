@@ -9,13 +9,18 @@
   frames, aspect-locked. Wheel = zoom, drag = move. Created on the first frame,
   destroyed on disconnect. On Windows the decode thread draws each frame
   straight into it with GDI (GdiPresenter), bypassing Tk for video.
+
+Only one receiver runs per session: launching it again (e.g. from the Start
+menu shortcut it keeps up to date) just brings the running one's window up.
 """
 
 import ctypes
 import json
 import logging
 import logging.handlers
+import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -27,6 +32,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 import autostart
+import single_instance
+import startmenu
 from discovery import DiscoveryListener
 from stream_client import StreamClient
 
@@ -522,6 +529,12 @@ class App(tk.Tk):
         # written by an older build to the current format.
         autostart.refresh_if_installed()
 
+        # Keep a Start menu shortcut so Windows search finds the app. Off the
+        # Tk thread: the first time it runs PowerShell (~1 s).
+        threading.Thread(
+            target=self._ensure_start_menu, daemon=True, name="DroidMirror-StartMenu"
+        ).start()
+
         self.discovery.start()
         self._create_tray_icon()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -545,6 +558,7 @@ class App(tk.Tk):
             return
         menu = pystray.Menu(
             pystray.MenuItem("開く", self._on_tray_open, default=True),
+            pystray.MenuItem("再起動", self._on_tray_restart),
             pystray.MenuItem("終了", self._on_tray_quit),
         )
         self._tray_icon = pystray.Icon(
@@ -560,10 +574,39 @@ class App(tk.Tk):
     def _on_tray_quit(self, _icon=None, _item=None):
         self.after(0, self._quit_app)
 
+    def _on_tray_restart(self, _icon=None, _item=None):
+        self.after(0, self._restart_app)
+
     def _show_window(self):
         self.deiconify()
         self.lift()
         self.focus_force()
+
+    def request_show(self):
+        """Thread-safe: another launch of the app asked us to show up."""
+        log.info("another launch asked to show the window")
+        self.after(0, self._show_window)
+
+    # ---------- Start menu shortcut ----------
+
+    def _ensure_start_menu(self):
+        # Background thread.
+        recorded = self._settings.get("start_menu_shortcut")
+        try:
+            signature = startmenu.ensure(_make_tray_image(), recorded)
+        except Exception:
+            log.warning("could not create the Start menu shortcut", exc_info=True)
+            return
+        if signature != recorded:
+            log.info("Start menu shortcut written: %s", startmenu.shortcut_path())
+            try:
+                self.after(0, self._remember_start_menu, signature)
+            except RuntimeError:
+                pass  # app already shutting down
+
+    def _remember_start_menu(self, signature: str):
+        self._settings["start_menu_shortcut"] = signature
+        save_settings(self._settings)
 
     # ---------- UI ----------
 
@@ -798,6 +841,41 @@ class App(tk.Tk):
         else:
             self._quit_app()
 
+    def _restart_app(self):
+        """Start a fresh receiver and quit this one (tray menu 再起動).
+
+        The new process waits for this one to exit before it claims the
+        single-instance lock; otherwise it would find this one still running
+        and just exit. It keeps the current visibility: hidden in the tray
+        stays hidden, an open window opens again."""
+        flags = ["--wait-for-pid", str(os.getpid())]
+        if self.state() == "withdrawn":
+            flags.append("--background")
+        argv = _relaunch_argv() + flags
+        frozen = getattr(sys, "frozen", False)
+        cwd = Path(sys.executable).parent if frozen else Path(__file__).resolve().parent
+        env = os.environ.copy()
+        if frozen:
+            # A onefile exe started from inside itself would otherwise reuse
+            # this process's unpacked files, which are deleted as soon as this
+            # one exits. Make it unpack its own (PyInstaller >= 6.9).
+            env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        log.info("restarting: %s", argv)
+        try:
+            subprocess.Popen(
+                argv,
+                cwd=str(cwd),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+        except OSError:
+            log.exception("restart failed: could not launch a new receiver")
+            return  # keep this one running rather than leave nothing
+        self._quit_app()
+
     def _quit_app(self):
         if self._tray_icon is not None:
             self._tray_icon.stop()
@@ -822,8 +900,45 @@ class App(tk.Tk):
         save_settings(self._settings)
 
 
-if __name__ == "__main__":
+def _relaunch_argv() -> list[str]:
+    """Command that starts this copy of the receiver again."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable]  # PyInstaller build: the exe itself
+    return [str(autostart._pythonw_path()), str(Path(__file__).resolve())]
+
+
+def _arg_value(args: list[str], name: str):
+    try:
+        return args[args.index(name) + 1]
+    except (ValueError, IndexError):
+        return None
+
+
+def main():
     setup_logging()
-    start_hidden = "--background" in sys.argv[1:]
+    args = sys.argv[1:]
+    start_hidden = "--background" in args
+    # Restart (tray menu): let the old receiver finish shutting down first, so
+    # its single-instance lock is free when we claim it below.
+    old_pid = _arg_value(args, "--wait-for-pid")
+    if old_pid is not None and old_pid.isdigit():
+        if not single_instance.wait_for_process_exit(int(old_pid), timeout_s=15):
+            log.warning("restart: previous receiver (pid %s) still running after 15s", old_pid)
+    instance = single_instance.claim()
+    if instance is None:
+        # Already running (typically in the tray after login autostart). A
+        # second receiver would race it for the phone's single connection.
+        if start_hidden:
+            log.info("receiver already running; background launch exits")
+        else:
+            log.info("receiver already running; asking it to show its window")
+            single_instance.request_show()
+        return
     log.info("receiver starting (background=%s)", start_hidden)
-    App(start_hidden=start_hidden).mainloop()
+    app = App(start_hidden=start_hidden)
+    instance.watch(app.request_show)
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
