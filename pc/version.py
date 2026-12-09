@@ -44,6 +44,13 @@ def major_minor(version: str | None) -> tuple[int, int] | None:
         return None
 
 
+def label(version: str | None) -> str:
+    """For display: 'v1.4.0', or 不明 when unknown."""
+    if not version or version == UNKNOWN:
+        return UNKNOWN
+    return f"v{version}" if version[0].isdigit() else version
+
+
 def compatible(a: str | None, b: str | None) -> bool:
     """True when both versions are known and share MAJOR.MINOR."""
     mm_a, mm_b = major_minor(a), major_minor(b)

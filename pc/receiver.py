@@ -616,7 +616,7 @@ class App(tk.Tk):
             pystray.MenuItem("終了", self._on_tray_quit),
         )
         self._tray_icon = pystray.Icon(
-            "DroidMirror", _make_tray_image(), f"DroidMirror {__version__}", menu
+            "DroidMirror", _make_tray_image(), f"DroidMirror {version.label(__version__)}", menu
         )
         # pystray's run() blocks on its own message loop; keep it off the Tk
         # thread. Menu callbacks fire here, so they marshal back via after().
@@ -669,7 +669,7 @@ class App(tk.Tk):
         frame.pack(fill="both", expand=True)
 
         # Packed first so it keeps its place when the window is small.
-        ttk.Label(frame, text=f"バージョン {__version__}", foreground="#888").pack(
+        ttk.Label(frame, text=version.label(__version__), foreground="#888").pack(
             side="bottom", anchor="e"
         )
 
@@ -757,7 +757,7 @@ class App(tk.Tk):
         )
         self._set_version_error(
             "スマホアプリとバージョンが違うため接続できません"
-            f"（PC: {__version__} / スマホ: {phone_version or version.UNKNOWN}）。"
+            f"（PC: {version.label(__version__)} / スマホ: {version.label(phone_version)}）。"
             "両方のアプリを同じバージョンにしてください。"
         )
         if first_time and self.state() in ("withdrawn", "iconic"):

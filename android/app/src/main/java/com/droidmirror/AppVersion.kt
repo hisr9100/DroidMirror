@@ -38,9 +38,16 @@ object AppVersion {
             ?.takeIf { it.isNotEmpty() }
     }
 
+    /** For display: "v1.4.0", or 不明 when unknown. */
+    fun label(version: String?): String = when {
+        version.isNullOrEmpty() -> "不明"
+        version[0].isDigit() -> "v$version"
+        else -> version
+    }
+
     fun mismatchMessage(pcVersion: String?): String =
         "PCアプリとバージョンが違うため接続できません" +
-            "（PC: ${pcVersion ?: "不明"} / スマホ: $name）。" +
+            "（PC: ${label(pcVersion)} / スマホ: ${label(name)}）。" +
             "両方のアプリを同じバージョンにしてください。"
 }
 

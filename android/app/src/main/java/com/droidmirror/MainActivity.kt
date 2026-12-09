@@ -49,7 +49,7 @@ class MainActivity : AppCompatActivity() {
         rgFrameRate = findViewById(R.id.rgFrameRate)
 
         tvIpAddress.text = getLocalIpAddress()
-        findViewById<TextView>(R.id.tvVersion).text = "バージョン ${AppVersion.name}"
+        findViewById<TextView>(R.id.tvVersion).text = AppVersion.label(AppVersion.name)
         defaultStatusColors = tvStatus.textColors
 
         // Restore the last-used frame rate, then persist it whenever the user
