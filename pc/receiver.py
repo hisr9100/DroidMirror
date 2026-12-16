@@ -6,8 +6,9 @@
   (X / Alt+F4) hides it to the system tray instead of quitting, so it keeps
   waiting for the phone in the background. Quit from the tray menu.
 - Window 2 (MirrorWindow, tk.Toplevel): borderless video window. Shows the live
-  frames, aspect-locked. Wheel = zoom, drag = move, right-click = menu
-  (メニュー = show window 1 / 再接続 / 切断). Created on the first frame, kept across a 再接続,
+  frames, aspect-locked. Wheel = zoom, drag = move, drag the top/bottom edge
+  = crop (hide rows the app leaves empty), right-click = menu (メニュー = show
+  window 1 / 再接続 / 切り取りを解除 / 切断). Created on the first frame, kept across a 再接続,
   destroyed on disconnect. On Windows the decode thread draws each frame
   straight into it with GDI (GdiPresenter), bypassing Tk for video.
 
@@ -32,6 +33,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 import autostart
+import mirror_crop
 import phone_setup
 import relaunch
 import single_instance
@@ -51,6 +53,9 @@ except ImportError:
 
 PORT = 5000
 MIN_MIRROR_WIDTH = 160
+
+# Mouse cursor over the mirror window's top/bottom edge (drag = crop).
+MIRROR_EDGE_CURSOR = "sb_v_double_arrow"
 
 # UI poll tick for status / discovery / fps messages. Windows timers only tick
 # every ~15.6 ms, so this really runs at ~64 Hz, not 250 Hz. That is why video
@@ -224,22 +229,25 @@ class GdiPresenter:
     timer, which on Windows only ticks every ~15.6 ms.
     """
 
-    def __init__(self, hwnd: int):
+    def __init__(self, hwnd: int, crop=mirror_crop.NO_CROP):
         self._hwnd = hwnd
         self._lock = threading.Lock()
         self._area = (0, 0)
-        self._last = None   # last frame, redrawn after Tk repaints the canvas
+        self._crop = crop   # (top, bottom) share of the frame's rows not drawn
+        self._last = None   # last frame (uncropped), redrawn after a resize or expose
         self.presented = 0  # frames drawn, for the measured-fps readout
 
     @classmethod
-    def create(cls, hwnd: int):
+    def create(cls, hwnd: int, crop=mirror_crop.NO_CROP):
         if _user32 is None or not hwnd:
             return None
-        return cls(hwnd)
+        return cls(hwnd, crop)
 
-    def set_area(self, width: int, height: int) -> None:
+    def set_view(self, width: int, height: int, crop) -> None:
+        """The client area's size and the crop to draw with, updated together."""
         with self._lock:
             self._area = (width, height)
+            self._crop = crop
 
     def present(self, bgra) -> bool:
         """Draw a frame now. Returns False once closed (window going away)."""
@@ -265,10 +273,15 @@ class GdiPresenter:
             self._last = None
 
     def _draw(self, bgra) -> None:
+        # Called with self._lock held, so _area and _crop are a consistent pair.
         area_w, area_h = self._area
         if area_w <= 1 or area_h <= 1:
             return  # not laid out yet; redraw() runs on the first <Configure>
-        h, w = bgra.shape[:2]
+        # Only the visible rows. A row slice of a C-contiguous array is still
+        # C-contiguous, so its data pointer can go to GDI as is (no copy).
+        start, stop = mirror_crop.crop_rows(bgra.shape[0], self._crop, area_h)
+        rows = bgra[start:stop]
+        h, w = rows.shape[:2]
         header = _BITMAPINFOHEADER(
             ctypes.sizeof(_BITMAPINFOHEADER), w, -h, 1, 32, _BI_RGB, 0, 0, 0, 0, 0
         )  # negative height = top-down rows, matching the numpy layout
@@ -276,7 +289,7 @@ class GdiPresenter:
         if not hdc:
             return
         try:
-            bits = bgra.ctypes.data
+            bits = rows.ctypes.data
             if w <= area_w and h <= area_h and min(area_w - w, area_h - h) <= 2:
                 # Normal case: the decoder already scaled it for this window.
                 x, y = (area_w - w) // 2, (area_h - h) // 2
@@ -304,15 +317,21 @@ class MirrorWindow(tk.Toplevel):
     def __init__(
         self, master, src_size, initial_geometry, topmost: bool, on_draw_size=None,
         on_show_main=None, on_reconnect=None, on_disconnect=None, can_reconnect=None,
+        initial_crop=mirror_crop.NO_CROP,
     ):
         """src_size is the stream's (width, height). on_draw_size((w, h)) is
         called on the Tk thread whenever the size frames should be decoded to
-        changes (window created or zoomed). on_show_main() / on_reconnect() /
-        on_disconnect() run from the right-click menu; can_reconnect() says
-        whether 再接続 is available right now."""
+        changes (window created, zoomed or cropped). on_show_main() /
+        on_reconnect() / on_disconnect() run from the right-click menu;
+        can_reconnect() says whether 再接続 is available right now.
+        initial_crop is the (top, bottom) crop to start with (see mirror_crop)."""
         super().__init__(master)
         self.src_w, self.src_h = src_size
         self.aspect = self.src_w / self.src_h
+        # Set before the first geometry: the window's height depends on it.
+        self._crop = initial_crop
+        self._drag = None       # edge drag in progress (crop), or None
+        self._cursor = ""       # cursor currently set on the surface
         self._on_draw_size = on_draw_size
         self._on_show_main = on_show_main
         self._on_reconnect = on_reconnect
@@ -327,8 +346,18 @@ class MirrorWindow(tk.Toplevel):
         self.configure(bg="black")
         self.attributes("-topmost", self._topmost)
 
-        self.canvas = tk.Canvas(self, bg="black", highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
+        # The surface frames are drawn on. With GDI (Windows) it is a Frame
+        # with an empty background: Tk then never paints it. A Canvas (or a
+        # Frame with a colour) repaints itself in its background colour on
+        # every resize and every configure(), cursor changes included, wiping
+        # the GDI-drawn frame until the next one arrives: the window flashed
+        # black when the cursor turned into the crop arrow and all through a
+        # crop drag. Without GDI, render() needs a Canvas for its image item.
+        if _user32 is not None:
+            self.surface = tk.Frame(self, bg="", highlightthickness=0)
+        else:
+            self.surface = tk.Canvas(self, bg="black", highlightthickness=0)
+        self.surface.pack(fill="both", expand=True)
 
         self._photo = None      # keep a reference or Tk garbage-collects it
         self._image_id = None
@@ -338,24 +367,36 @@ class MirrorWindow(tk.Toplevel):
         self._apply_initial_geometry(initial_geometry)
         self._force_app_window()
 
-        # Windows: the decode thread draws frames straight into the canvas.
+        # Windows: the decode thread draws frames straight into the surface.
         # None elsewhere (or if GDI is unavailable): render() uses PhotoImage.
-        self.presenter = GdiPresenter.create(self.canvas.winfo_id())
-        # Tk repaints the (item-less) canvas black when it is resized or
-        # exposed; put the last frame back, and re-target the decoder's size.
-        self.canvas.bind("<Configure>", self._on_canvas_configure)
-        self.canvas.bind("<Expose>", self._schedule_redraw)
+        self.presenter = (
+            GdiPresenter.create(self.surface.winfo_id(), crop=self._crop)
+            if isinstance(self.surface, tk.Frame) else None
+        )
+        # Resized or exposed: put the last frame back (nothing else paints
+        # the surface), and re-target the decoder's size.
+        self.surface.bind("<Configure>", self._on_surface_configure)
+        self.surface.bind("<Expose>", self._schedule_redraw)
 
-        # Drag to move (title-bar-like), wheel to resize. Bound on both the
-        # window and the canvas so the whole surface is interactive.
-        for w in (self, self.canvas):
-            w.bind("<ButtonPress-1>", self._start_move)
-            w.bind("<B1-Motion>", self._on_move)
+        # Wheel to resize. Bound on both the window and the surface so the
+        # whole surface is interactive.
+        for w in (self, self.surface):
             w.bind("<MouseWheel>", self._on_wheel)        # Windows / macOS
             w.bind("<Button-4>", self._on_wheel_linux_up)  # X11 scroll up
             w.bind("<Button-5>", self._on_wheel_linux_dn)  # X11 scroll down
 
-        # Right-click menu. Bound on the window only: the canvas's bindtags
+        # Drag the top/bottom edge to crop, anywhere else to move (title-bar
+        # like); the cursor turns into a double arrow over an edge. Bound on
+        # the window only: the surface's bindtags include its toplevel, so
+        # events on the surface reach these too, and binding both would run
+        # each handler twice.
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Motion>", self._on_hover)
+        self.bind("<Leave>", self._on_leave)
+
+        # Right-click menu. Bound on the window only: the surface's bindtags
         # include its toplevel, so binding both would pop the menu twice.
         self._menu = tk.Menu(self, tearoff=0)
         self._menu.add_command(
@@ -365,6 +406,10 @@ class MirrorWindow(tk.Toplevel):
             label="再接続", command=lambda: self._run_menu_action(self._on_reconnect)
         )
         self._reconnect_index = self._menu.index("end")
+        self._menu.add_command(
+            label="切り取りを解除", command=lambda: self._run_menu_action(self.reset_crop)
+        )
+        self._reset_crop_index = self._menu.index("end")
         self._menu.add_separator()
         self._menu.add_command(
             label="切断", command=lambda: self._run_menu_action(self._on_disconnect)
@@ -377,6 +422,10 @@ class MirrorWindow(tk.Toplevel):
         available = self._can_reconnect is None or self._can_reconnect()
         self._menu.entryconfigure(
             self._reconnect_index, state="normal" if available else "disabled"
+        )
+        self._menu.entryconfigure(
+            self._reset_crop_index,
+            state="normal" if mirror_crop.is_cropped(self._crop) else "disabled",
         )
         try:
             self._menu.tk_popup(event.x_root, event.y_root)
@@ -401,7 +450,7 @@ class MirrorWindow(tk.Toplevel):
         if not w or w < MIN_MIRROR_WIDTH:
             # Default: fit a tall phone within ~900px height.
             w = max(MIN_MIRROR_WIDTH, round(900 * self.aspect))
-        h = max(1, round(w / self.aspect))
+        h = mirror_crop.window_height(w, self.aspect, self._crop)
         if x is None or y is None:
             # Place near the control window.
             x = self.master.winfo_x() + self.master.winfo_width() + 20
@@ -459,6 +508,111 @@ class MirrorWindow(tk.Toplevel):
         except tk.TclError:
             pass
 
+    # ---------- mouse: crop (top/bottom edge) or move (elsewhere) ----------
+
+    def _edge_at(self, y_root: int):
+        """The edge ("top" / "bottom") under screen y, or None.
+
+        Uses the root coordinate: event.y is relative to whichever widget got
+        the event (window or surface)."""
+        return mirror_crop.hit_edge(y_root - self.winfo_rooty(), self.winfo_height())
+
+    def _set_cursor(self, name: str):
+        if name != self._cursor:
+            self._cursor = name
+            self.surface.configure(cursor=name)
+
+    def _on_hover(self, event):
+        if self._drag is not None:
+            state = event.state if isinstance(event.state, int) else 0
+            if state & 0x100:  # Button1Mask: the drag is still going
+                return  # keep the double arrow for the whole drag
+            # <Motion> without button 1 held: the ButtonRelease-1 that ends the
+            # drag was lost (e.g. to the right-click menu). Drop the stale drag.
+            self._drag = None
+        on_edge = self._edge_at(event.y_root) is not None
+        self._set_cursor(MIRROR_EDGE_CURSOR if on_edge else "")
+
+    def _on_leave(self, _event):
+        if self._drag is None:
+            self._set_cursor("")
+
+    def _on_press(self, event):
+        edge = self._edge_at(event.y_root)
+        if edge is None:
+            self._drag = None
+            self._start_move(event)
+            return
+        self._drag = {
+            "edge": edge,
+            "start_crop": self._crop,
+            "start_y_root": event.y_root,
+            "start_geom": (
+                self.winfo_x(), self.winfo_y(), self.winfo_width(), self.winfo_height()
+            ),
+        }
+        self._set_cursor(MIRROR_EDGE_CURSOR)
+
+    def _on_drag(self, event):
+        drag = self._drag
+        if drag is None:
+            self._on_move(event)
+            return
+        crop, geom = mirror_crop.drag_step(
+            drag["start_geom"], self.aspect, drag["start_crop"], drag["edge"],
+            event.y_root - drag["start_y_root"],
+        )
+        current = (self.winfo_x(), self.winfo_y(), self.winfo_width(), self.winfo_height())
+        if crop != self._crop or geom != current:
+            self._apply_crop(crop, geom)
+
+    def _on_release(self, _event):
+        self._drag = None
+        px, py = self.winfo_pointerxy()
+        inside = (
+            self.winfo_rootx() <= px < self.winfo_rootx() + self.winfo_width()
+            and self.winfo_rooty() <= py < self.winfo_rooty() + self.winfo_height()
+        )
+        on_edge = inside and self._edge_at(py) is not None
+        self._set_cursor(MIRROR_EDGE_CURSOR if on_edge else "")
+
+    def _apply_crop(self, crop, geom):
+        """Show crop in a window at geom = (x, y, w, h)."""
+        x, y, w, h = geom
+        self._crop = crop
+        if self.presenter is not None:
+            # Before the resize, so the next frame already uses the new crop;
+            # <Configure> sets it again with the final size.
+            self.presenter.set_view(w, h, crop)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        if self.presenter is not None:
+            # Apply the new geometry now rather than at idle time and draw the
+            # frame straight away: the picture follows the drag at once, a
+            # still phone screen sends no new frame, and after a top-edge drag
+            # Windows leaves the old pixels top-aligned (shifted) until redrawn.
+            self.update_idletasks()
+            self.presenter.redraw()
+
+    def reset_crop(self):
+        """Show the whole frame again (right-click menu 切り取りを解除). The
+        window grows around the picture, which stays where it is."""
+        try:
+            if not self.winfo_exists() or not mirror_crop.is_cropped(self._crop):
+                return
+        except tk.TclError:
+            return  # window already gone (menu action ran after a disconnect)
+        self._drag = None
+        geom = mirror_crop.recrop_geometry(
+            self.winfo_x(), self.winfo_y(), self.winfo_width(), self.winfo_height(),
+            self.aspect, self._crop, mirror_crop.NO_CROP, "content",
+        )
+        self._apply_crop(mirror_crop.NO_CROP, geom)
+
+    @property
+    def crop(self):
+        """The current (top, bottom) crop (see mirror_crop)."""
+        return self._crop
+
     # ---------- move ----------
 
     def _start_move(self, event):
@@ -482,7 +636,7 @@ class MirrorWindow(tk.Toplevel):
 
     def _zoom(self, factor: float):
         new_w = max(MIN_MIRROR_WIDTH, round(self.winfo_width() * factor))
-        new_h = max(1, round(new_w / self.aspect))
+        new_h = mirror_crop.window_height(new_w, self.aspect, self._crop)
         self.geometry(f"{new_w}x{new_h}+{self.winfo_x()}+{self.winfo_y()}")
 
     # ---------- rendering ----------
@@ -493,17 +647,20 @@ class MirrorWindow(tk.Toplevel):
             return self.presenter.presented
         return self._fallback_shown
 
-    def _on_canvas_configure(self, event):
+    def _on_surface_configure(self, event):
         if self.presenter is not None:
-            self.presenter.set_area(event.width, event.height)
+            self.presenter.set_view(event.width, event.height, self._crop)
         if event.width > 1 and event.height > 1 and self._on_draw_size is not None:
             # Decode straight to the on-screen size: no per-frame resize later.
-            self._on_draw_size(_fit(self.src_w, self.src_h, event.width, event.height))
+            # With a crop that is the full frame whose visible rows fill it.
+            self._on_draw_size(mirror_crop.decode_size(
+                self.src_w, self.src_h, self._crop, event.width, event.height
+            ))
         self._schedule_redraw()
 
     def _schedule_redraw(self, _event=None):
-        # after_idle: Tk's own canvas repaint is queued as an idle task too,
-        # ahead of this one, so the frame is drawn back over it.
+        # after_idle: once pending geometry changes have been applied, so the
+        # frame is drawn at the surface's final size.
         if self.presenter is not None:
             self.after_idle(self.presenter.redraw)
 
@@ -518,10 +675,15 @@ class MirrorWindow(tk.Toplevel):
         if self.presenter is not None:
             self.presenter.present(frame_bgra)
             return
-        canvas_w = self.canvas.winfo_width()
-        canvas_h = self.canvas.winfo_height()
+        canvas = self.surface
+        if not isinstance(canvas, tk.Canvas):
+            return  # GDI surface whose presenter could not be made
+        canvas_w = canvas.winfo_width()
+        canvas_h = canvas.winfo_height()
         if canvas_w <= 1 or canvas_h <= 1:
             return
+        start, stop = mirror_crop.crop_rows(frame_bgra.shape[0], self._crop, canvas_h)
+        frame_bgra = frame_bgra[start:stop]
         h, w = frame_bgra.shape[:2]
         # Scale to fit the canvas while preserving aspect (canvas already matches
         # the aspect, so this fills it with negligible letterboxing). Usually a
@@ -539,10 +701,10 @@ class MirrorWindow(tk.Toplevel):
 
         cx, cy = canvas_w // 2, canvas_h // 2
         if self._image_id is None:
-            self._image_id = self.canvas.create_image(cx, cy, image=photo, anchor="center")
+            self._image_id = canvas.create_image(cx, cy, image=photo, anchor="center")
         else:
-            self.canvas.coords(self._image_id, cx, cy)
-            self.canvas.itemconfig(self._image_id, image=photo)
+            canvas.coords(self._image_id, cx, cy)
+            canvas.itemconfig(self._image_id, image=photo)
 
 
 class App(tk.Tk):
@@ -1080,6 +1242,10 @@ class App(tk.Tk):
             on_reconnect=self._on_reconnect_clicked,
             on_disconnect=self._on_disconnect_clicked,
             can_reconnect=lambda: self.client.is_streaming,
+            # Only a crop saved for this same stream size applies.
+            initial_crop=mirror_crop.crop_from_setting(
+                self._settings.get("mirror_crop"), (src_w, src_h)
+            ),
         )
         self._presenter = self.mirror.presenter
         self._shown_sample = None
@@ -1088,11 +1254,26 @@ class App(tk.Tk):
         self._presenter = None
         self._shown_sample = None
         if self.mirror is not None:
-            # Capture geometry for next time before destroying.
-            self._settings["mirror_geometry"] = self.mirror.current_geometry()
+            # Capture geometry and crop for next time before destroying.
+            self._remember_mirror()
             self.mirror.destroy()
             self.mirror = None
         self._drain_frame_queue()
+
+    def _remember_mirror(self):
+        """Copy the mirror window's geometry and crop into the settings (not
+        saved to disk here). Call only while self.mirror exists."""
+        mirror = self.mirror
+        self._settings["mirror_geometry"] = mirror.current_geometry()
+        # A crop saved for another stream size (other phone/orientation) is
+        # kept when this session ended uncropped.
+        value = mirror_crop.updated_crop_setting(
+            self._settings.get("mirror_crop"), mirror.crop, (mirror.src_w, mirror.src_h)
+        )
+        if value is None:
+            self._settings.pop("mirror_crop", None)
+        else:
+            self._settings["mirror_crop"] = value
 
     def _drain_frame_queue(self):
         try:
@@ -1261,7 +1442,7 @@ class App(tk.Tk):
     def _persist_settings(self):
         self._settings["main_geometry"] = self.geometry()
         if self.mirror is not None:
-            self._settings["mirror_geometry"] = self.mirror.current_geometry()
+            self._remember_mirror()
         self._settings["topmost"] = self.topmost_var.get()
         save_settings(self._settings)
 
