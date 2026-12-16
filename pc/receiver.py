@@ -21,21 +21,22 @@ import logging
 import logging.handlers
 import os
 import queue
-import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 import autostart
 import phone_setup
+import relaunch
 import single_instance
 import startmenu
+import updater
 import version
 from discovery import DiscoveryListener
 from stream_client import StreamClient, send_version_notice
@@ -57,6 +58,11 @@ MIN_MIRROR_WIDTH = 160
 # directly (GdiPresenter). Only the first frame, and every frame on the
 # PhotoImage fallback path, waits for this poll.
 POLL_INTERVAL_MS = 4
+
+# Self-update (packaged exe): first look a little after startup, so it does
+# not compete with connecting to the phone, then every few hours.
+UPDATE_FIRST_CHECK_MS = 10_000
+UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 
 # A refused phone keeps broadcasting until it hears from us; tell it again at
 # most this often.
@@ -540,7 +546,9 @@ class MirrorWindow(tk.Toplevel):
 
 
 class App(tk.Tk):
-    def __init__(self, start_hidden: bool = False):
+    def __init__(self, start_hidden: bool = False, updated_from: str | None = None):
+        """updated_from: the version this one replaced, when started right
+        after a self-update (announced once)."""
         super().__init__()
         self.title("DroidMirror")
         self.minsize(320, 200)
@@ -570,6 +578,10 @@ class App(tk.Tk):
         self._presenter: GdiPresenter | None = None
         self._shown_sample = None        # (time, frames_shown) for display fps
         self._mismatch_notice = None     # ((ip, phone version), time) last refused
+        self._update_release: updater.Release | None = None  # newer release, once known
+        self._update_busy = False        # downloading / installing an update
+        self._update_announced: set[str] = set()  # versions already announced in the tray
+        self._update_notice_until_connected = False  # "update the phone too" is showing
 
         self.client = StreamClient(
             on_frame=self._on_frame,
@@ -598,6 +610,12 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(POLL_INTERVAL_MS, self._poll)
 
+        if updater.supported():
+            self.after(UPDATE_FIRST_CHECK_MS, self._check_for_update)
+        if updated_from:
+            # Give the tray icon a moment to appear before it shows a balloon.
+            self.after(2000, self._announce_update_done, updated_from)
+
         # Login autostart (--background): stay hidden in the tray and keep
         # waiting for the phone, without popping the control window. Only hide
         # when there's a tray to reopen from; otherwise the app would be
@@ -618,11 +636,15 @@ class App(tk.Tk):
     def _create_tray_icon(self):
         if not _HAS_TRAY:
             return
-        menu = pystray.Menu(
-            pystray.MenuItem("開く", self._on_tray_open, default=True),
+        items = [pystray.MenuItem("開く", self._on_tray_open, default=True)]
+        if updater.supported():
+            # 「更新を確認」, or 「vX.Y.Z に更新」 once a newer release is known.
+            items.append(pystray.MenuItem(self._tray_update_text, self._on_tray_update))
+        items += [
             pystray.MenuItem("再起動", self._on_tray_restart),
             pystray.MenuItem("終了", self._on_tray_quit),
-        )
+        ]
+        menu = pystray.Menu(*items)
         self._tray_icon = pystray.Icon(
             "DroidMirror", _make_tray_image(), f"DroidMirror {version.label(__version__)}", menu
         )
@@ -639,6 +661,44 @@ class App(tk.Tk):
     def _on_tray_restart(self, _icon=None, _item=None):
         self.after(0, self._restart_app)
 
+    def _tray_update_text(self, _item=None) -> str:
+        release = self._update_release
+        if release is not None:
+            return f"{version.label(release.version)} に更新"
+        return "更新を確認"
+
+    def _on_tray_update(self, _icon=None, _item=None):
+        self.after(0, self._on_tray_update_ui)
+
+    def _on_tray_update_ui(self):
+        if self._update_release is not None:
+            self._on_update_clicked()
+        else:
+            self._show_window()  # the result appears in the window
+            self._check_for_update(manual=True)
+
+    def _refresh_tray_menu(self):
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.update_menu()
+            except Exception:
+                log.debug("tray menu refresh failed", exc_info=True)
+
+    def _tray_notify(self, message: str):
+        """Balloon from the tray icon: the window is often hidden there."""
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.notify(message, "DroidMirror")
+            except Exception:
+                log.debug("tray notification failed", exc_info=True)
+
+    def _call_soon(self, func, *args):
+        """From a background thread: run func on the Tk thread."""
+        try:
+            self.after(0, func, *args)
+        except (RuntimeError, tk.TclError):
+            pass  # shutting down
+
     def _show_window(self):
         self.deiconify()
         self.lift()
@@ -648,6 +708,156 @@ class App(tk.Tk):
         """Thread-safe: another launch of the app asked us to show up."""
         log.info("another launch asked to show the window")
         self.after(0, self._show_window)
+
+    # ---------- self-update (packaged exe only) ----------
+
+    def _set_update_notice(self, text: str | None, button: bool = False):
+        self._update_notice_until_connected = False  # replaced, whatever it was
+        if not text:
+            self.update_var.set("")
+            self.update_row.pack_forget()
+            return
+        self.update_var.set(text)
+        if button:
+            self.update_button.pack(side="right", padx=(8, 0))
+        else:
+            self.update_button.pack_forget()
+        # Leave room for the button only when it is there.
+        self.update_label.configure(wraplength=290 if button else 370)
+        if not self.update_row.winfo_manager():
+            self.update_row.pack(fill="x", pady=(0, 8), before=self.fps_label)
+        self._fit_height()
+
+    def _clear_update_notice_later(self, text: str, delay_ms: int):
+        """Hide an informational notice after a while, unless it changed."""
+        self.after(delay_ms, lambda: self.update_var.get() == text and self._set_update_notice(None))
+
+    def _check_for_update(self, manual: bool = False):
+        """Ask GitHub for a newer release in the background. The automatic
+        check re-arms itself; manual ones (tray 「更新を確認」) report every
+        outcome, automatic ones only a newer release."""
+        if not manual:
+            self.after(UPDATE_CHECK_INTERVAL_MS, self._check_for_update)
+        if self._update_busy:
+            return
+        if manual:
+            self._set_update_notice("更新を確認しています...")
+
+        def work():
+            try:
+                release, error = updater.check_for_update(), None
+            except Exception as e:  # offline, API error, rate limit, bad JSON
+                release, error = None, e
+            self._call_soon(self._on_update_checked, release, error, manual)
+
+        threading.Thread(target=work, daemon=True, name="DroidMirror-UpdateCheck").start()
+
+    def _on_update_checked(self, release, error, manual: bool):
+        if self._update_busy:
+            return
+        if error is not None:
+            log.info("update check failed: %s", error)
+            if manual:
+                text = f"更新を確認できませんでした（{error}）"
+                self._set_update_notice(text)
+                self._clear_update_notice_later(text, 15_000)
+            return
+        if release is None:
+            log.info("no newer release than %s", __version__)
+            if manual:
+                text = f"最新版です（{version.label(__version__)}）"
+                self._set_update_notice(text)
+                self._clear_update_notice_later(text, 8_000)
+            return
+        log.info("update available: %s", release.version)
+        self._update_release = release
+        label = version.label(release.version)
+        self._set_update_notice(f"新しいバージョン {label} があります", button=True)
+        self._refresh_tray_menu()
+        if release.version not in self._update_announced:
+            self._update_announced.add(release.version)
+            self._tray_notify(f"新しいバージョン {label} があります。トレイメニューの「{label} に更新」から入れ替えられます。")
+
+    def _on_update_clicked(self):
+        release = self._update_release
+        if release is None or self._update_busy:
+            return
+        label = version.label(release.version)
+        if self._connecting:
+            self._show_window()
+            if not messagebox.askokcancel(
+                "DroidMirror",
+                f"{label} に更新するため、ミラーリングを終了してアプリを再起動します。よろしいですか？",
+                parent=self,
+            ):
+                return
+        log.info("updating to %s", release.version)
+        self._update_busy = True
+        self.update_button.configure(state="disabled")
+        self._set_update_notice(f"{label} をダウンロード中...", button=True)
+        dest = updater.download_path()
+        shown = [-1]
+
+        def progress(done, total):
+            if total <= 0:
+                return
+            percent = done * 100 // total
+            if percent != shown[0]:  # at most ~100 UI updates
+                shown[0] = percent
+                self._call_soon(self.update_var.set, f"{label} をダウンロード中... {percent}%")
+
+        def work():
+            try:
+                updater.download(release, dest, progress)
+                error = None
+            except updater.UpdateError as e:
+                error = str(e)
+            except Exception as e:
+                log.exception("update download failed")
+                error = f"ダウンロードに失敗しました: {e}"
+            self._call_soon(self._on_update_downloaded, release, dest, error)
+
+        threading.Thread(target=work, daemon=True, name="DroidMirror-UpdateDownload").start()
+
+    def _on_update_downloaded(self, release, dest, error):
+        old = None
+        if error is None:
+            try:
+                old = updater.install(dest)
+            except updater.UpdateError as e:
+                error = str(e)
+            except OSError as e:
+                log.exception("update install failed")
+                error = f"入れ替えに失敗しました: {e}"
+        if error is None and not relaunch.spawn(self._relaunch_flags("--updated-from", __version__)):
+            updater.rollback(old)
+            error = "新しいバージョンを起動できませんでした"
+        if error is not None:
+            log.warning("update to %s failed: %s", release.version, error)
+            self._update_busy = False
+            self.update_button.configure(state="normal")
+            self._set_update_notice(f"更新できませんでした: {error}", button=True)
+            if self.state() == "withdrawn":
+                self._tray_notify(f"更新できませんでした: {error}")
+            return
+        log.info("updated to %s; handing over to the new exe", release.version)
+        self._quit_app()
+
+    def _announce_update_done(self, previous: str):
+        log.info("updated from %s to %s", previous, __version__)
+        text = f"{version.label(__version__)} に更新しました（{version.label(previous)} から）"
+        if version.major_minor(previous) != version.major_minor(__version__):
+            # The phone app must match MAJOR.MINOR, so it needs updating too;
+            # the QR dialog links the APK of exactly this release. Keep this
+            # one up until the phone connects.
+            text += "。スマホアプリも「スマホにアプリを入れる（QRコード）」から入れ直してください"
+            self._set_update_notice(text)
+            self._update_notice_until_connected = True
+        else:
+            self._set_update_notice(text)
+            self._clear_update_notice_later(text, 20_000)
+        if self.state() == "withdrawn":
+            self._tray_notify(text)
 
     # ---------- Start menu shortcut ----------
 
@@ -697,8 +907,20 @@ class App(tk.Tk):
         # window is deliberately the one NOT picked up by screen-share pickers,
         # so the overlay never appears in what others see.
         self.fps_var = tk.StringVar(value="")
-        ttk.Label(frame, textvariable=self.fps_var, foreground="#2a8a4a").pack(
-            anchor="w", pady=(0, 12)
+        self.fps_label = ttk.Label(frame, textvariable=self.fps_var, foreground="#2a8a4a")
+        self.fps_label.pack(anchor="w", pady=(0, 12))
+
+        # Self-update notice ("new version" + 更新 button, progress, result);
+        # packed above the fps line only while there is something to say.
+        self.update_row = ttk.Frame(frame)
+        self.update_var = tk.StringVar(value="")
+        self.update_label = ttk.Label(
+            self.update_row, textvariable=self.update_var, foreground="#1565c0",
+            wraplength=370, justify="left",
+        )
+        self.update_label.pack(side="left", fill="x", expand=True)
+        self.update_button = ttk.Button(
+            self.update_row, text="更新", command=self._on_update_clicked
         )
 
         self.disconnect_button = ttk.Button(
@@ -947,6 +1169,10 @@ class App(tk.Tk):
             self.status_var.set(message)
         elif kind == "connected":
             self.status_var.set("ミラーリング中")
+            if self._update_notice_until_connected:
+                # The phone app was updated to match: the reminder is done.
+                self._update_notice_until_connected = False
+                self._set_update_notice(None)
         elif kind in ("error", "stopped"):
             log.info("session ended (%s): %s", kind, message)
             self._destroy_mirror()
@@ -1005,33 +1231,16 @@ class App(tk.Tk):
         single-instance lock; otherwise it would find this one still running
         and just exit. It keeps the current visibility: hidden in the tray
         stays hidden, an open window opens again."""
-        flags = ["--wait-for-pid", str(os.getpid())]
-        if self.state() == "withdrawn":
-            flags.append("--background")
-        argv = _relaunch_argv() + flags
-        frozen = getattr(sys, "frozen", False)
-        cwd = Path(sys.executable).parent if frozen else Path(__file__).resolve().parent
-        env = os.environ.copy()
-        if frozen:
-            # A onefile exe started from inside itself would otherwise reuse
-            # this process's unpacked files, which are deleted as soon as this
-            # one exits. Make it unpack its own (PyInstaller >= 6.9).
-            env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-        log.info("restarting: %s", argv)
-        try:
-            subprocess.Popen(
-                argv,
-                cwd=str(cwd),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-            )
-        except OSError:
-            log.exception("restart failed: could not launch a new receiver")
+        log.info("restarting")
+        if not relaunch.spawn(self._relaunch_flags()):
             return  # keep this one running rather than leave nothing
         self._quit_app()
+
+    def _relaunch_flags(self, *extra: str) -> list[str]:
+        flags = ["--wait-for-pid", str(os.getpid()), *extra]
+        if self.state() == "withdrawn":
+            flags.append("--background")
+        return flags
 
     def _quit_app(self):
         if self._tray_icon is not None:
@@ -1057,13 +1266,6 @@ class App(tk.Tk):
         save_settings(self._settings)
 
 
-def _relaunch_argv() -> list[str]:
-    """Command that starts this copy of the receiver again."""
-    if getattr(sys, "frozen", False):
-        return [sys.executable]  # PyInstaller build: the exe itself
-    return [str(autostart._pythonw_path()), str(Path(__file__).resolve())]
-
-
 def _arg_value(args: list[str], name: str):
     try:
         return args[args.index(name) + 1]
@@ -1075,8 +1277,9 @@ def main():
     setup_logging()
     args = sys.argv[1:]
     start_hidden = "--background" in args
-    # Restart (tray menu): let the old receiver finish shutting down first, so
-    # its single-instance lock is free when we claim it below.
+    # Restart (tray menu 再起動 or after a self-update): let the old receiver
+    # finish shutting down first, so its single-instance lock is free when we
+    # claim it below.
     old_pid = _arg_value(args, "--wait-for-pid")
     if old_pid is not None and old_pid.isdigit():
         if not single_instance.wait_for_process_exit(int(old_pid), timeout_s=15):
@@ -1092,7 +1295,14 @@ def main():
             single_instance.request_show()
         return
     log.info("receiver starting (background=%s)", start_hidden)
-    app = App(start_hidden=start_hidden)
+    if updater.supported():
+        # The previous exe after a self-update, or a download that never
+        # finished. Only now that we own the lock: another launch must not
+        # delete the download of the running receiver.
+        threading.Thread(
+            target=updater.cleanup_leftovers, daemon=True, name="DroidMirror-UpdateCleanup"
+        ).start()
+    app = App(start_hidden=start_hidden, updated_from=_arg_value(args, "--updated-from"))
     instance.watch(app.request_show)
     app.mainloop()
 
