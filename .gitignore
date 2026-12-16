@@ -28,6 +28,9 @@ pc/*.spec
 .DS_Store
 Thumbs.db
 
-# Release signing keys (never commit)
+# Release signing keys (never commit). Keep them in signing/: everything
+# there but its README is ignored; *.jks / *.keystore anywhere else too.
+signing/*
+!signing/README.md
 *.jks
 *.keystore

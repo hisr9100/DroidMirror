@@ -119,4 +119,4 @@ git push origin v1.4.0
 powershell -ExecutionPolicy Bypass -File scripts\setup-signing.ps1
 ```
 
-作った鍵ファイル（既定では `%USERPROFILE%\DroidMirror-release.jks`）とパスワードは、必ずバックアップしてください。なくすと、スマホアプリを上書き更新できなくなります。
+鍵ファイルはリポジトリの `signing\DroidMirror-release.jks` に作られます（`signing\` の中身は `.gitignore` で除外されているので、コミットされません）。鍵ファイルとパスワードは、必ず別の場所にもバックアップしてください。なくすと、スマホアプリを上書き更新できなくなります。

@@ -13,13 +13,14 @@
         powershell -ExecutionPolicy Bypass -File scripts\setup-signing.ps1
 
 .PARAMETER KeystorePath
-    鍵ファイルの保存先。リポジトリの外に置きます（既定: ホームフォルダ）。
+    鍵ファイルの保存先（既定: リポジトリの signing\DroidMirror-release.jks）。
+    signing\ の中身は .gitignore で除外されているので、コミットされません。
 
 .PARAMETER Alias
     鍵の別名。
 #>
 param(
-    [string]$KeystorePath = (Join-Path $HOME 'DroidMirror-release.jks'),
+    [string]$KeystorePath = (Join-Path $PSScriptRoot '..\signing\DroidMirror-release.jks'),
     [string]$Alias = 'droidmirror'
 )
 
@@ -86,6 +87,7 @@ if ($LASTEXITCODE -ne 0 -or -not $repo) {
 Write-Host "登録先リポジトリ: $repo"
 
 # --- 鍵の作成（または既存の鍵の確認） ---
+$KeystorePath = [IO.Path]::GetFullPath($KeystorePath)
 $existing = Test-Path $KeystorePath
 if ($existing) {
     Write-Host "既存の鍵ファイルを使います: $KeystorePath"
@@ -96,6 +98,7 @@ if ($existing) {
     }
 } else {
     Write-Host "新しい鍵ファイルを作ります: $KeystorePath"
+    New-Item -ItemType Directory -Force (Split-Path $KeystorePath) | Out-Null
     Write-Host 'パスワードは半角英数字と記号で6文字以上にしてください（空白と " は使えません）。'
     while ($true) {
         $password = Read-PlainPassword 'パスワード'
